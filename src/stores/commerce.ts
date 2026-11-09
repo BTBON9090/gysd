@@ -1,6 +1,10 @@
+import { useSessionStore } from './session'
+import { uatMode, type Versioned } from '@/api/uat'
+import { SharedApiError } from '@/api/shared'
 import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import { useOnboardingStore } from './onboarding'
+import { sharedMode, sharedRequest } from '@/api/shared'
 
 export type ListingStatus = 'reviewing' | 'rejected' | 'on_sale' | 'offline'
 export type OrderStatus = 'pending_payment' | 'pending_contract' | 'in_service' | 'pending_acceptance' | 'completed' | 'cancelled'
@@ -130,31 +134,71 @@ export function serviceStatus(s: Service, parkId?: string, allParkIds: string[] 
 }
 export const useCommerceStore = defineStore('commerce', () => {
   const ob = useOnboardingStore()
+  const session=useSessionStore()
+  const previewKey=computed(()=>`gysd-uat-browser-preview-${session.supplierScope||'signed-out'}`)
+  const previewFields=['cases','services','orders','refunds','invoices','reviews','walletOpen'] as const
+  function previewData(){try{const stored=JSON.parse(localStorage.getItem(previewKey.value)||'{}');return Object.fromEntries(previewFields.filter(k=>k in stored).map(k=>[k,stored[k]]))}catch{return {}}}
   const key = computed(() => `gysd-commerce-${ob.activeId}`)
   const fallback = () => defaults(ob.draft.park, ob.draft.serviceName || ob.draft.entityName, ob.draft.merchantIntro)
-  const data = ref<CommerceData>(read(key.value, { ...demoData(fallback()), shop: fallback().shop }))
-  watch(key, () => { data.value = read(key.value, { ...demoData(fallback()), shop: fallback().shop }); initializeComplexExample(); refreshTimedTransitions() })
+  const emptyCommerce = ():CommerceData => ({parks:[],shop:{name:'',intro:'',logo:'',introImages:[],teamImages:[]},cases:[],services:[],orders:[],refunds:[],invoices:[],reviews:[],walletOpen:false})
+  const data = ref<CommerceData>(uatMode ? {...emptyCommerce(),...previewData()} : read(key.value, { ...demoData(fallback()), shop: fallback().shop }))
+  const shopVersion = ref(0), shopLoaded = ref(false), shopConflict = ref(false)
+  let shopRequest:{scope:string;task:Promise<void>}|undefined
+  function refreshShop():Promise<void> {
+    if(!uatMode || !session.canManageSupplier)return Promise.resolve()
+    const scope=session.supplierScope
+    if(shopRequest?.scope===scope)return shopRequest.task
+    let task!:Promise<void>
+    task=(async()=>{try{const result=await sharedRequest<Versioned<Shop>>('/supplier/shop');if(scope!==session.supplierScope)return;data.value.shop={...emptyCommerce().shop,...result.value};if(session.user && result.value?.name?.trim())session.updateSupplierName(result.value.name.trim());shopVersion.value=result.version;shopLoaded.value=true;shopConflict.value=false}finally{if(shopRequest?.task===task)shopRequest=undefined}})()
+    shopRequest={scope,task};return task
+  }
+
+  const sharedParks = ref<Park[]>([])
+  const parkLoadError = ref('')
+  async function refreshParks() {
+    if (!sharedMode) return
+    const scope=session.supplierScope
+    try {
+      const parks=await sharedRequest<Park[]>(uatMode && !session.canManageSupplier ? '/parks' : '/supplier/parks')
+      if(uatMode && scope!==session.supplierScope)return
+      sharedParks.value = parks
+      data.value.parks = uatMode ? sharedParks.value : sharedParks.value.filter(p => p.joinedAt)
+      parkLoadError.value = ''
+    } catch(error) { if(!uatMode || scope===session.supplierScope)parkLoadError.value = error instanceof Error ? error.message : '园区加载失败' }
+  }
+  watch(()=>session.supplierScope,()=>{if(!uatMode)return;data.value={...emptyCommerce(),...previewData()};shopVersion.value=0;shopLoaded.value=false;shopConflict.value=false;sharedParks.value=[];parkLoadError.value='';void refreshParks()},{flush:'sync'})
+  watch(key, () => { if(uatMode)return; data.value = read(key.value, { ...demoData(fallback()), shop: fallback().shop }); initializeComplexExample(); refreshTimedTransitions(); if(sharedMode) void refreshParks() })
   watch(() => ob.draft.park, (name) => {
-    if (!name || data.value.services.length || data.value.orders.length || data.value.parks.length !== 1) return
+    if (uatMode || !name || data.value.services.length || data.value.orders.length || data.value.parks.length !== 1) return
     const old = data.value.parks[0]
     if (old.name === name) return
     const option = PARK_OPTIONS.find(p => p.name === name)
     data.value.parks[0] = option ? { ...option, joinedAt: old.joinedAt || now() } : { id: 'park-entry', name, address: '入驻申请园区', joinedAt: old.joinedAt || now() }
   })
-  watch(() => ob.draft.serviceName, (name) => { if (name && !data.value.shop.name) data.value.shop.name = name })
-  watch(() => ob.draft.merchantIntro, (intro) => { if (intro && !data.value.shop.intro) data.value.shop.intro = intro })
-  watch(data, () => localStorage.setItem(key.value, JSON.stringify(data.value)), { deep: true })
+  watch(() => ob.draft.serviceName, (name) => { if (!uatMode && name && !data.value.shop.name) data.value.shop.name = name })
+  watch(() => ob.draft.merchantIntro, (intro) => { if (!uatMode && intro && !data.value.shop.intro) data.value.shop.intro = intro })
+  watch(data, () => { if(!uatMode)localStorage.setItem(key.value, JSON.stringify(data.value));else if(session.user)localStorage.setItem(previewKey.value,JSON.stringify(Object.fromEntries(previewFields.map(k=>[k,data.value[k]])))) }, { deep: true })
   watch(() => data.value.orders.map(o => [o.id, o.status, o.paid, o.refunded, o.shareRate].join(':')).join('|'), () => {
     // Demo settlement response; real integrations supply this amount from the server.
     for (const o of data.value.orders) if (['completed', 'cancelled'].includes(o.status)) o.settlementAmount = Math.round(Math.max(0, o.paid - o.refunded) * (1 - o.shareRate / 100) * 100) / 100
   }, { immediate: true })
-  const joinedParks = computed(() => data.value.parks.filter(p => p.joinedAt))
-  const availableParks = computed(() => PARK_OPTIONS.filter(p => !data.value.parks.some(item => item.id === p.id || item.name === p.name)))
+  const joinedParks = computed(() => uatMode ? data.value.parks : data.value.parks.filter(p => p.joinedAt))
+  const availableParks = computed(() => (sharedMode ? sharedParks.value : PARK_OPTIONS).filter(p => !data.value.parks.some(item => item.id === p.id || item.name === p.name)))
   const activeRefund = (orderId: string) => data.value.refunds.find(r => r.orderId === orderId && ['pending', 'client_confirm', 'rejected'].includes(r.status))
   const customerInvoiced = (orderId: string) => data.value.invoices.some(inv => inv.kind === 'customer' && inv.status === 'issued' && inv.orderIds.includes(orderId))
   const invoiceable = (o: Order) => Math.max(0, o.paid - o.refunded - data.value.invoices.filter(i => i.kind === 'customer' && i.status === 'issued' && i.orderIds.includes(o.id)).reduce((n, i) => n + (i.amounts?.[o.id] ?? i.amount / i.orderIds.length), 0))
-  function joinPark(parkId: string) { const park = availableParks.value.find(p => p.id === parkId); if (!park) return false; data.value.parks.push({ ...park, joinedAt: now() }); return true }
-  function saveShop(shop: Shop) { data.value.shop = { ...clone(shop), savedAt: now() } }
+  async function joinPark(parkId: string) { const park = availableParks.value.find(p => p.id === parkId); if (!park) return false; const joined = sharedMode ? await sharedRequest<Park>(`/supplier/parks/${encodeURIComponent(parkId)}/join`, {method:'POST'}) : {...park,joinedAt:now()}; data.value.parks.push(joined); return true }
+  async function saveShop(shop: Shop) {
+    const next = {...clone(shop), savedAt:now()}
+    if(uatMode){
+      if(!session.canManageSupplier)throw new Error('当前账号没有供应商经营权限')
+      const scope=session.supplierScope
+      if(!shopLoaded.value)throw new Error('请先读取店铺资料后保存')
+      if(shopConflict.value)throw new Error('店铺资料已被其他会话更新，请保留修改内容，重新读取后再编辑')
+      try{const result=await sharedRequest<Versioned<Shop>>('/supplier/shop',{method:'PUT',body:JSON.stringify({value:next,version:shopVersion.value})});if(scope!==session.supplierScope)throw new Error('账号已变化，请重新读取店铺资料');data.value.shop={...emptyCommerce().shop,...result.value};if(session.user && result.value?.name?.trim())session.updateSupplierName(result.value.name.trim());shopVersion.value=result.version}
+      catch(error){if(error instanceof SharedApiError && error.status===409){shopConflict.value=true;throw new Error('店铺资料已被其他会话更新，本次尚未保存。请保留修改内容，重新读取后再编辑。')}throw error}
+    }else data.value.shop=next
+  }
   function saveCase(item: Case) { const at = data.value.cases.findIndex(x => x.id === item.id); if (at < 0) data.value.cases.unshift(clone(item)); else data.value.cases[at] = clone(item) }
   function deleteCase(caseId: string) { data.value.cases = data.value.cases.filter(x => x.id !== caseId); data.value.services.forEach(s => s.caseIds = s.caseIds.filter(x => x !== caseId)) }
   function saveService(service: Service, parkIds?: string[]) {
@@ -304,6 +348,7 @@ export const useCommerceStore = defineStore('commerce', () => {
     const marker = `gysd-complex-fixture-v1-${ob.activeId}`
     if (!localStorage.getItem(marker)) { prepareComplexOrderDemo(); localStorage.setItem(marker, '1') }
   }
+  if(!uatMode) {
   initializeComplexExample()
   // Backfill only missing metadata on legacy demo orders; never alter transaction state.
   for (const sample of demoData(fallback()).orders) {
@@ -323,5 +368,6 @@ export const useCommerceStore = defineStore('commerce', () => {
   }
   refreshTimedTransitions()
   window.setInterval(refreshTimedTransitions, 60_000)
-  return { data, joinedParks, availableParks, activeRefund, customerInvoiced, invoiceable, joinPark, saveShop, saveCase, deleteCase, saveService, changeListing, deleteService, createOrder, submitContract, confirmContract, requestAcceptance, concludeAcceptance, createRefund, decideRefund, finalizeRefund, cancelRefund, issueInvoice, returnInvoice, addReview, reset, seed, addMissingExamples, preparePublishDemo, prepareComplexOrderDemo, payOrderStage, refreshTimedTransitions }
+  } else { void refreshParks() }
+  return { data, refreshShop, shopLoaded, shopConflict, joinedParks, availableParks, refreshParks, parkLoadError, activeRefund, customerInvoiced, invoiceable, joinPark, saveShop, saveCase, deleteCase, saveService, changeListing, deleteService, createOrder, submitContract, confirmContract, requestAcceptance, concludeAcceptance, createRefund, decideRefund, finalizeRefund, cancelRefund, issueInvoice, returnInvoice, addReview, reset, seed, addMissingExamples, preparePublishDemo, prepareComplexOrderDemo, payOrderStage, refreshTimedTransitions }
 })

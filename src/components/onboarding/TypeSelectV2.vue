@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { ArrowRight, Factory, Handshake, ShoppingBag, Truck } from 'lucide-vue-next'
 
+defineProps<{busy?:boolean}>()
 const emit = defineEmits<{ start: [type: 'service' | 'procurement'] }>()
 const types = [
   { id: 'service', label: '服务商', icon: Handshake, available: true },
@@ -47,13 +48,13 @@ const steps = ['核验经营主体', '填写入驻资料', '提交园区审核',
         </div>
         <div v-else class="demo-note">视觉占位，不会创建申请或进入服务商表单。</div>
 
-        <button class="apply-button" type="button" :disabled="!current.available" @click="emit('start', selected as 'service' | 'procurement')">
-          {{ current.available ? '申请入驻' : '待业务定义' }} <ArrowRight v-if="current.available" :size="17" />
+        <button class="apply-button" type="button" :disabled="!current.available || busy" @click="emit('start', selected as 'service' | 'procurement')">
+          {{ busy ? '正在创建…' : current.available ? '申请入驻' : '待业务定义' }} <ArrowRight v-if="current.available" :size="17" />
         </button>
       </section>
     </div>
 
-    <p class="existing-hint">已有申请？从顶栏「切换主体」选择申请，可继续填写或查看审核进度。</p>
+    <p class="existing-hint">已有申请？从顶栏「切换供应商」选择申请，可继续填写或查看审核进度。</p>
   </div>
 </template>
 

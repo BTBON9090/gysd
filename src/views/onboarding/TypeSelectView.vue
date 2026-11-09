@@ -1,25 +1,36 @@
 <script setup lang="ts">
+import {ref} from 'vue'
 import { useRouter } from 'vue-router'
 import { ArrowRight, CheckCircle2, ClipboardList, Clock3, Handshake } from 'lucide-vue-next'
 import { useOnboardingStore } from '@/stores/onboarding'
 import { useAcceptanceStore } from '@/stores/acceptance'
 import OnboardingShell from '@/components/onboarding/OnboardingShell.vue'
 import TypeSelectV2 from '@/components/onboarding/TypeSelectV2.vue'
+import {uatMode} from '@/api/uat'
+import {ElMessage} from 'element-plus'
 
 const router = useRouter()
 const ob = useOnboardingStore()
 const acc = useAcceptanceStore()
+const creating=ref(false)
 
-function start(type: 'service' | 'procurement' = 'service') {
-  if (ob.entityVerified || ob.draft.entityName || ob.status !== 'draft') ob.createApplication()
+async function start(type: 'service' | 'procurement' = 'service') {
+  if(uatMode){
+    if(creating.value)return
+    creating.value=true
+    try{await ob.createApplication(type);await router.push('/onboarding/entity')}catch(error){ElMessage.error(error instanceof Error?error.message:'创建申请失败')}finally{creating.value=false}
+    return
+  }
+  if (ob.entityVerified || ob.draft.entityName || ob.status !== 'draft') await ob.createApplication(type)
   ob.draft.supplierType = type
   ob.persist()
+  if(uatMode)try{await ob.saveDraft()}catch(error){ElMessage.error(error instanceof Error?error.message:'保存失败');return}
   acc.setEntryStatus('pending')
   router.push('/onboarding/entity')
 }
 
-function openApplication(id: string) {
-  if (!ob.selectApplication(id)) return
+async function openApplication(id: string) {
+  if (!(await ob.selectApplication(id))) return
   acc.setEntryStatus(ob.status === 'approved' ? 'approved' : 'pending')
   if (ob.status === 'reviewing' || ob.status === 'rejected' || ob.status === 'approved') router.push('/onboarding/progress')
   else router.push(ob.entityVerified ? `/onboarding/step/${Math.max(1, Math.min(5, ob.maxStep))}` : '/onboarding/entity')
@@ -28,7 +39,7 @@ function openApplication(id: string) {
 
 <template>
   <OnboardingShell :show-steps="false" :show-footer="false">
-    <TypeSelectV2 v-if="acc.versionId === 'v2.0-light'" @start="start" />
+    <TypeSelectV2 v-if="uatMode || acc.versionId === 'v2.0-light'" :busy="creating" @start="start" />
     <div v-else class="landing">
       <header class="intro">
         <p class="eyebrow">供应商入驻</p>

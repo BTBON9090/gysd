@@ -1,3 +1,7 @@
+import { ElMessage } from 'element-plus'
+import { enterClientPark } from '@/utils/clientNavigation'
+import { uatRouteTarget } from '@/utils/uatAccess'
+import { uatMode } from '@/api/uat'
 import { createRouter, createWebHashHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
 import AppShell from '@/components/layout/AppShell.vue'
@@ -5,11 +9,14 @@ import { useAcceptanceStore } from '@/stores/acceptance'
 import { useCommerceStore } from '@/stores/commerce'
 import { useSessionStore } from '@/stores/session'
 import { useOnboardingStore } from '@/stores/onboarding'
+import { useProductsStore } from '@/stores/products'
+import { sharedMode } from '@/api/shared'
+import { applicationHome, hasApprovedApplication, isEntryRoute } from '@/utils/onboardingAccess'
 
-const entryPage = () => useAcceptanceStore().entryStatus === 'approved' || useOnboardingStore().status === 'approved' ? '/park' : '/workspace'
+const entryPage = () => uatMode ? '/workspace' : sharedMode ? applicationHome(useOnboardingStore()) : useAcceptanceStore().entryStatus === 'approved' || useOnboardingStore().status === 'approved' ? '/park' : '/workspace'
 
 const routes: RouteRecordRaw[] = [
-  { path: '/login', name: 'demo-login', component: () => import('@/views/DemoLoginView.vue'), meta: { title: '重新进入演示' } },
+  { path: '/login', name: 'demo-login', component: () => import('@/views/DemoLoginView.vue'), meta: { title: uatMode ? '账号登录' : '重新进入演示' } },
   { path: '/customer-demo', name: 'customer-demo', component: () => import('@/views/CustomerDemoView.vue'), meta: { title: '园区客户端演示' } },
   {
     path: '/',
@@ -26,7 +33,8 @@ const routes: RouteRecordRaw[] = [
         path: 'onboarding',
         component: () => import('@/views/onboarding/OnboardingLayout.vue'),
         children: [
-          { path: '', redirect: '/workspace' },
+          { path: '', redirect: '/onboarding/start' },
+          { path: 'start', name: 'onboarding-start', component: () => import('@/views/onboarding/TypeSelectView.vue'), meta: { title: '供应商入驻' } },
           { path: 'entity', name: 'onboarding-entity', component: () => import('@/views/onboarding/EntityView.vue'), meta: { title: '经营主体' } },
           { path: 'step/:n', name: 'onboarding-step', component: () => import('@/views/onboarding/StepView.vue'), meta: { title: '供应商入驻' } },
           { path: 'progress', name: 'onboarding-progress', component: () => import('@/views/onboarding/ProgressView.vue'), meta: { title: '入驻进度查询' } },
@@ -57,26 +65,59 @@ const routes: RouteRecordRaw[] = [
       { path: 'merchant', name: 'merchant', component: () => import('@/views/merchant/MerchantArchiveView.vue'), meta: { title: '商户管理' } },
       { path: 'merchant/change', name: 'merchant-change', component: () => import('@/views/merchant/MerchantChangeView.vue'), meta: { title: '入驻信息变更' } },
       { path: 'settings', name: 'settings', component: () => import('@/views/settings/ProfileView.vue'), meta: { title: '个人信息' } },
+      { path: 'application', name: 'uat-application', redirect: '/onboarding/entity' },
+      { path: 'applications', name: 'uat-applications', component: () => import('@/views/uat/ApplicationsView.vue'), meta: { title: '入驻审核' } },
       { path: 'settings/member', name: 'settings-member', component: () => import('@/views/settings/MembersView.vue'), meta: { title: '成员管理' } },
+      { path: 'settings/invitations', name: 'settings-invitations', component: () => import('@/views/settings/InvitationsView.vue'), meta: { title: '我的邀请' } },
+      { path: 'brand/applications', name: 'brand-applications', component: () => import('@/views/procurement/SupplierBrandApplications.vue'), meta: { title: '品牌申请' } },
     ],
   },
 ]
 
 const router = createRouter({
-  history: createWebHashHistory(),
+  history: createWebHashHistory(import.meta.env.BASE_URL),
   routes,
   scrollBehavior: () => ({ top: 0 }),
 })
 
-router.beforeEach((to) => {
+router.beforeEach(async (to) => {
   const session = useSessionStore()
+  if (uatMode) {
+    if (!session.loaded) { try { await session.refresh() } catch { if (to.path !== '/login') return '/login' } }
+    if(session.loggedIn && to.path==='/customer-demo'){const park=typeof to.query.park==='string'?to.query.park:session.user?.currentParkId;try{await enterClientPark(park);return false}catch(e){ElMessage.error(e instanceof Error?e.message:'园区切换失败，请重试');return '/workspace'}}
+    const redirect = uatRouteTarget(to.path, session.loggedIn, session.isAdmin, session.canManageSupplier)
+    if (redirect) return redirect
+    if(session.loggedIn && ['/onboarding/entity','/onboarding/progress'].includes(to.path) || session.loggedIn && to.path.startsWith('/onboarding/step/')){
+      const ob=useOnboardingStore()
+      try{await ob.loadCloud();if(!ob.activeId)return '/onboarding/start'}catch{/* Layout shows load failure with retry. */}
+    }
+    if (session.isAdmin && to.path === '/applications') {
+      window.location.assign('/operations/#/applications')
+      return false
+    }
+    if (to.path.startsWith('/product/') && to.name !== 'product-new') await useProductsStore().refresh()
+    return uatRouteTarget(to.path, session.loggedIn, session.isAdmin, session.canManageSupplier)
+  }
   if (!session.loggedIn && to.path !== '/login') return '/login'
   if (session.loggedIn && to.path === '/login') return entryPage()
   const acc = useAcceptanceStore()
-  if (to.query.entry === 'approved') acc.setEntryStatus('approved')
-  if (to.query.entry === 'pending') acc.setEntryStatus('pending')
-  if (acc.entryStatus === 'pending' && !['/workspace', '/settings', '/customer-demo'].includes(to.path) && !to.path.startsWith('/onboarding/')) {
+  const ob = useOnboardingStore()
+  if (sharedMode) acc.setEntryStatus(hasApprovedApplication(ob) ? 'approved' : 'pending')
+  else {
+    if (to.query.entry === 'approved') acc.setEntryStatus('approved')
+    if (to.query.entry === 'pending') acc.setEntryStatus('pending')
+  }
+  if (acc.entryStatus === 'pending' && !isEntryRoute(to.path)) {
     return '/workspace'
+  }
+  if (sharedMode && (to.path.startsWith('/product') || to.path.startsWith('/procurement/orders'))) {
+    if (ob.draft.supplierType !== 'procurement') return '/park'
+    // Lists load their own data and show progress/errors. Do not freeze the
+    // previous page while a slow network request is still pending.
+    if (to.name !== 'product' && to.name !== 'procurement-orders') await useProductsStore().refresh()
+    // The user can switch subjects while the first request is in flight.
+    if (!hasApprovedApplication(ob)) return '/workspace'
+    if (ob.draft.supplierType !== 'procurement') return '/park'
   }
   if (to.path === '/service/new' && !useCommerceStore().data.walletOpen) return '/wallet'
 })

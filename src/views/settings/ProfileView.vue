@@ -3,7 +3,7 @@
  * 基础设置 · 个人信息（PRD §6.8.1）
  * 头像 / 姓名本地保存；密码与手机号按 PRD 规则校验后更新本地演示资料（无中台）。
  */
-import { computed, nextTick, onUnmounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   ElButton,
@@ -21,15 +21,20 @@ import type { FormInstance, FormRules } from 'element-plus'
 import { Camera, KeyRound, LogOut, Smartphone, Trash2, UserRound } from 'lucide-vue-next'
 import { useProfileStore } from '@/stores/profile'
 import { useOnboardingStore } from '@/stores/onboarding'
+import { uatMode } from '@/api/uat'
+import { saveUatAvatar } from '@/utils/demoMedia'
 import { useSessionStore } from '@/stores/session'
 
-const MAX_AVATAR_BYTES = 5 * 1024 * 1024
+const MAX_AVATAR_BYTES = 4 * 1024 * 1024
 
 const profile = useProfileStore()
 const ob = useOnboardingStore()
 const router = useRouter()
 const session = useSessionStore()
 
+const avatarSaving=ref(false),mobileSubmitting=ref(false)
+async function reloadProfile(){if(nameEditing.value&&nameDirty.value){try{await ElMessageBox.confirm('重新读取会替换未保存的姓名，确认继续？','重新读取资料',{confirmButtonText:'重新读取',cancelButtonText:'取消'})}catch{return}}try{await profile.loadCloud(true);nameDraft.value=profile.name}catch(e){ElMessage.error(e instanceof Error?e.message:'资料读取失败')}}
+onMounted(()=>{if(uatMode)void profile.loadCloud().catch(()=>{})})
 const fileRef = ref<HTMLInputElement | null>(null)
 
 /* ===== 只读展示 ===== */
@@ -38,7 +43,7 @@ const maskedMobile = computed(() =>
   /^1\d{10}$/.test(profile.mobile) ? profile.mobile.replace(/^(\d{3})\d{4}(\d{4})$/, '$1****$2') : profile.mobile,
 )
 const avatarInitial = computed(() => (profile.name || '供').trim().slice(0, 1))
-const merchantName = computed(() => ob.entityVerified ? ob.draft.entityName : '暂无当前商户')
+const merchantName = computed(() => uatMode?(session.canManageSupplier?session.user?.supplierName || '当前供应商':'暂无已入驻商户'):ob.entityVerified?ob.draft.entityName:'暂无当前商户')
 
 /* ===== 头像与姓名：本地保存 ===== */
 const nameDraft = ref(profile.name)
@@ -69,21 +74,21 @@ function onAvatarChange(event: Event) {
     return
   }
   if (file.size > MAX_AVATAR_BYTES) {
-    ElMessage.warning('头像不能超过 5MB')
+    ElMessage.warning(`头像不能超过 4MB`)
     return
   }
   const reader = new FileReader()
   reader.onload = () => {
     const img = new Image()
-    img.onload = () => {
+    img.onload = async () => {
       const canvas = document.createElement('canvas')
       canvas.width = canvas.height = 256
       const context = canvas.getContext('2d')
       if (!context) { ElMessage.error('头像处理失败，请重试'); return }
       const side = Math.min(img.width, img.height)
       context.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 256, 256)
-      profile.setAvatar(canvas.toDataURL('image/jpeg', 0.85))
-      ElMessage.success('头像已更新')
+      avatarSaving.value=true
+      try{if(uatMode){const blob=await new Promise<Blob|null>(resolve=>canvas.toBlob(resolve,'image/jpeg',0.85));if(!blob)throw new Error('头像处理失败');const source=await saveUatAvatar(new File([blob],'avatar.jpg',{type:'image/jpeg'}));await profile.setAvatar(source)}else await profile.setAvatar(canvas.toDataURL('image/jpeg',0.85));ElMessage.success('头像已更新')}catch(e){ElMessage.error(e instanceof Error?e.message:'头像保存失败')}finally{avatarSaving.value=false}
     }
     img.onerror = () => ElMessage.error('头像读取失败，请重试')
     img.src = String(reader.result || '')
@@ -92,18 +97,18 @@ function onAvatarChange(event: Event) {
   reader.readAsDataURL(file)
 }
 
-function removeAvatar() {
-  profile.setAvatar('')
-  ElMessage.success('已恢复默认头像')
-}
+async function removeAvatar() {try{await profile.setAvatar('');ElMessage.success('已恢复默认头像')}catch(e){ElMessage.error(e instanceof Error?e.message:'保存失败')}}
 
-function saveName() {
+async function saveName() {
+  if(profile.saving)return
+  try {
   if (nameDirty.value) {
-    profile.setName(nameDraft.value)
+    await profile.setName(nameDraft.value)
     ElMessage.success('姓名已保存')
   }
   nameDraft.value = profile.name
   nameEditing.value = false
+  }catch(e){ElMessage.error(e instanceof Error?e.message:'姓名保存失败')}
 }
 
 /* ===== 密码：≥8 位且含字母与数字（PRD §6.8.1） ===== */
@@ -115,7 +120,8 @@ const pwdTitle = computed(() => (profile.hasPassword ? '修改密码' : '设置�
 
 function validateOld(_rule: unknown, value: string, callback: (error?: Error) => void) {
   if (!value) return callback(new Error('请输入原密码'))
-  profile.verifyPassword(value).then((ok) => callback(ok ? undefined : new Error('原密码不正确')))
+  if(uatMode)return callback()
+  profile.verifyPassword(value).then((ok) => callback(ok ? undefined : new Error('原密码不正确'))).catch(e=>callback(new Error(e instanceof Error?e.message:'密码校验失败')))
 }
 
 function validateConfirm(_rule: unknown, value: string, callback: (error?: Error) => void) {
@@ -128,8 +134,7 @@ const pwdRules = computed<FormRules>(() => ({
   old: profile.hasPassword ? [{ validator: validateOld, trigger: 'blur' }] : [],
   next: [
     { required: true, message: '请输入新密码', trigger: 'blur' },
-    { min: 8, message: '密码至少 8 位', trigger: 'blur' },
-    { pattern: /^(?=.*[A-Za-z])(?=.*\d).+$/, message: '密码须同时包含字母和数字', trigger: 'blur' },
+    { min:12, max:128, message:'密码需为 12–128 位', trigger: 'blur' },
   ],
   confirm: [{ validator: validateConfirm, trigger: 'blur' }],
 }))
@@ -150,10 +155,10 @@ async function submitPassword() {
   pwdSubmitting.value = true
   try {
     const label = pwdTitle.value
-    await profile.setPassword(pwdForm.next)
+    await profile.setPassword(pwdForm.next,pwdForm.old)
     ElMessage.success(`${label}成功`)
     pwdVisible.value = false
-  } finally {
+  } catch(e){ElMessage.error(e instanceof Error?e.message:'密码修改失败')} finally {
     pwdSubmitting.value = false
   }
 }
@@ -180,6 +185,7 @@ function stopCountdown() {
 }
 
 function sendCode() {
+  if(uatMode){ElMessage.info('短信服务尚未接入，请使用密码验证');return}
   demoCode.value = String(Math.floor(100000 + Math.random() * 900000))
   clearTimer()
   countdown.value = 60
@@ -191,7 +197,7 @@ function sendCode() {
 }
 
 function openMobile() {
-  mobileForm.verifyMode = 'sms'
+  mobileForm.verifyMode = 'password'
   mobileForm.newMobile = ''
   mobileForm.code = ''
   mobileForm.password = ''
@@ -214,6 +220,8 @@ async function submitMobile() {
     ElMessage.warning('新手机号不能与原手机号相同')
     return
   }
+  mobileSubmitting.value=true
+  try {
   if (mobileForm.verifyMode === 'sms') {
     if (!demoCode.value) { ElMessage.warning('请先获取原手机号验证码'); return }
     if (mobileForm.code.trim() !== demoCode.value) { ElMessage.warning('原手机号验证码不正确'); return }
@@ -223,9 +231,10 @@ async function submitMobile() {
       return
     }
   }
-  profile.setMobile(mobileForm.newMobile)
+  await profile.setMobile(mobileForm.newMobile)
   closeMobile()
-  ElMessage.success('手机号更换成功')
+  ElMessage.success(uatMode?'联系手机号已更新':'手机号更换成功')
+  }catch(e){ElMessage.error(e instanceof Error?e.message:'手机号更新失败')}finally{mobileSubmitting.value=false}
 }
 
 /* ===== 退出登录：二次确认（PRD §6.5.5） ===== */
@@ -240,8 +249,7 @@ async function logout() {
   } catch {
     return
   }
-  session.logout()
-  router.replace('/login')
+  try{await session.logout();if(uatMode)window.location.assign(import.meta.env.BASE_URL+'#/login');else await router.replace('/login')}catch(e){ElMessage.error(e instanceof Error?e.message:'退出失败')}
 }
 
 onUnmounted(stopCountdown)
@@ -249,7 +257,7 @@ onUnmounted(stopCountdown)
 
 <template>
   <div class="profile-page">
-    <header class="page-intro"><span class="intro-icon"><UserRound :size="24" /></span><div><h1>个人信息</h1></div></header>
+    <header class="page-intro"><span class="intro-icon"><UserRound :size="24" /></span><div><h1>个人信息</h1></div><ElButton v-if="uatMode" :loading="profile.loading" @click="reloadProfile">重新读取</ElButton></header><p v-if="uatMode && profile.cloudError" class="profile-cloud-error" role="alert">{{profile.cloudError}}</p>
 
     <div class="card-grid">
       <!-- 个人资料 -->
@@ -260,7 +268,7 @@ onUnmounted(stopCountdown)
             class="avatar-btn"
             type="button"
             :aria-label="profile.avatar ? '更换头像' : '上传头像'"
-            @click="pickAvatar"
+            :disabled="avatarSaving || profile.loading || profile.saving" @click="pickAvatar"
           >
             <img v-if="profile.avatar" :src="profile.avatar" alt="当前头像" />
             <span v-else class="avatar-letter">{{ avatarInitial }}</span>
@@ -284,12 +292,12 @@ onUnmounted(stopCountdown)
               @click="startEditName"
             >{{ profile.name }}</strong>
             <div class="avatar-actions">
-              <ElButton size="small" @click="pickAvatar">更换头像</ElButton>
+              <ElButton size="small" :disabled="avatarSaving || profile.loading || profile.saving" @click="pickAvatar">更换头像</ElButton>
               <ElButton v-if="profile.avatar" size="small" text @click="removeAvatar">
                 <Trash2 :size="13" /> 恢复默认
               </ElButton>
             </div>
-            <p>支持 JPG / PNG，建议 1:1，不超过 5MB。</p>
+            <p>支持 JPG / PNG，建议 1:1，不超过 4MB。</p>
           </div>
           <input ref="fileRef" class="sr-only" type="file" accept="image/*" @change="onAvatarChange" />
         </div>
@@ -314,7 +322,7 @@ onUnmounted(stopCountdown)
           </div>
           <div class="fact">
             <dt>当前角色</dt>
-            <dd><ElTag size="small" type="success" effect="light">管理员</ElTag></dd>
+            <dd><ElTag size="small" type="success" effect="light">{{uatMode ? session.isAdmin ? '平台管理员' : session.canManageSupplier ? ({owner:'供应商负责人',admin:'供应商管理员',operator:'供应商操作员'}[session.user?.supplierRole || 'owner']) : '采购用户' : '供应商负责人'}}</ElTag></dd>
           </div>
         </dl>
       </section>
@@ -327,7 +335,7 @@ onUnmounted(stopCountdown)
             <span class="sec-ic"><KeyRound :size="17" /></span>
             <div class="sec-main">
               <strong>登录密码</strong>
-              <p>{{ profile.hasPassword ? '密码须至少 8 位，且包含字母与数字。' : '尚未设置密码，建议设置后使用密码登录。' }}</p>
+              <p>密码需为 12–128 位。</p>
             </div>
             <span class="sec-state" :class="profile.hasPassword ? 'on' : 'off'">
               {{ profile.hasPassword ? '已设置' : '未设置' }}
@@ -339,8 +347,8 @@ onUnmounted(stopCountdown)
           <li>
             <span class="sec-ic"><Smartphone :size="17" /></span>
             <div class="sec-main">
-              <strong>绑定手机号</strong>
-              <p>已绑定 <span class="num">{{ maskedMobile }}</span>，更换需验证原手机号或密码。</p>
+              <strong>联系手机号</strong>
+              <p>{{profile.mobile ? '仅用于联系，尚未进行短信校验。' : '尚未填写联系手机号。'}}</p>
             </div>
             <ElButton plain size="small" @click="openMobile">更换手机号</ElButton>
           </li>
@@ -363,7 +371,7 @@ onUnmounted(stopCountdown)
           <ElInput v-model="pwdForm.old" type="password" show-password placeholder="请输入原密码" autocomplete="current-password" />
         </ElFormItem>
         <ElFormItem label="新密码" prop="next">
-          <ElInput v-model="pwdForm.next" type="password" show-password placeholder="至少 8 位，包含字母和数字" autocomplete="new-password" />
+          <ElInput v-model="pwdForm.next" type="password" show-password placeholder="12–128 位" autocomplete="new-password" />
         </ElFormItem>
         <ElFormItem label="确认新密码" prop="confirm">
           <ElInput v-model="pwdForm.confirm" type="password" show-password placeholder="请再次输入新密码" autocomplete="new-password" />
@@ -385,9 +393,9 @@ onUnmounted(stopCountdown)
         <strong class="num">{{ maskedMobile }}</strong>
       </div>
       <ElRadioGroup v-model="mobileForm.verifyMode" class="mobile-radio">
-        <ElRadio value="sms">原手机号验证码</ElRadio>
+        <ElRadio value="sms" :disabled="true">原手机号验证码</ElRadio>
         <ElRadio value="password" :disabled="!profile.hasPassword">密码验证</ElRadio>
-      </ElRadioGroup>
+      </ElRadioGroup><p class="mobile-boundary">短信服务尚未接入，请使用登录密码确认。此手机号仅用于联系资料，不表示已完成短信或实名验证。</p>
       <ElForm label-position="top" @submit.prevent>
         <ElFormItem label="新手机号码">
           <ElInput v-model="mobileForm.newMobile" maxlength="11" placeholder="请输入 11 位新手机号" />
@@ -407,7 +415,7 @@ onUnmounted(stopCountdown)
       </ElForm>
       <template #footer>
         <ElButton @click="closeMobile">取消</ElButton>
-        <ElButton type="primary" @click="submitMobile">确认更换</ElButton>
+        <ElButton type="primary" :loading="mobileSubmitting" @click="submitMobile">确认更换</ElButton>
       </template>
     </ElDialog>
   </div>
@@ -599,3 +607,5 @@ onUnmounted(stopCountdown)
 }
 
 </style>
+
+<style scoped>.page-intro>.el-button{margin-left:auto}.profile-cloud-error{margin:0 0 16px;padding:11px 14px;color:#a33a32;background:#fff2ef;border-radius:7px;font-size:13px}.mobile-boundary{font-size:12px;color:#65738a;line-height:1.6;margin:8px 0 16px}</style>

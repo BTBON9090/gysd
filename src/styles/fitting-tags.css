@@ -1,0 +1,7 @@
+/* Shared one-row sizing for the existing Element Plus multiple selectors. */
+.fitting-tags.el-cascader,
+.fitting-tags.el-select { width: 100%; min-width: 0; }
+.fitting-tags .el-cascader__tags > .el-tag,
+.fitting-tags .el-select__selection .el-tag { max-width: var(--fitting-tag-max-width, 210px); }
+.fitting-tags .el-cascader__tags > .el-tag { flex-shrink: 0; }
+.fitting-tags .el-tag__content { min-width: 0; overflow: hidden; text-overflow: ellipsis; }

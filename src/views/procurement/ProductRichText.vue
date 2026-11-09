@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { sharedMode } from '@/api/shared'
+import { saveDemoImage } from '@/utils/demoMedia'
 import { computed, watch, onBeforeUnmount } from 'vue'
 import { ElButton, ElMessage, ElTooltip } from 'element-plus'
 import { Bold, Italic, Underline, List, ListOrdered, ImagePlus, Undo2, Redo2 } from 'lucide-vue-next'
@@ -19,12 +21,18 @@ watch(model, value => {
   if (editor.value && safeProductHtml(editor.value.getHTML()) !== safeProductHtml(value)) editor.value.commands.setContent(safeProductHtml(value), { emitUpdate: false })
 })
 onBeforeUnmount(() => editor.value?.destroy())
-function upload(event: Event) {
+async function upload(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
   if (!['image/jpeg','image/png','image/webp'].includes(file.type) || file.size > 1024 * 1024) { ElMessage.warning('详情图片支持 JPG、PNG、WebP，单张不超过 1MB'); input.value = ''; return }
-  if ((model.value.match(/data:image\//g) || []).length >= 2) { ElMessage.warning('详情最多插入 2 张图片，其他图片请添加到商品图片 / 视频'); input.value = ''; return }
+  if ((model.value.match(/<img\b/gi) || []).length >= 2) { ElMessage.warning('详情最多插入 2 张图片，其他图片请添加到商品图片 / 视频'); input.value = ''; return }
+  if (sharedMode) {
+    try { const src = await saveDemoImage(file); editor.value?.chain().focus().setImage({src, alt:'商品详情图片'}).run() }
+    catch (error) { ElMessage.error(error instanceof Error ? error.message : '图片上传失败') }
+    finally { input.value = '' }
+    return
+  }
   const reader = new FileReader()
   reader.onload = () => editor.value?.chain().focus().setImage({ src: String(reader.result), alt: '商品详情图片' }).run()
   reader.readAsDataURL(file)

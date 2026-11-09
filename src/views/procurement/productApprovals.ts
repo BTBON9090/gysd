@@ -12,15 +12,16 @@ export function submitApprovals(product: Product, type: string, parks: { id: str
   })]
 }
 
-export function finishApprovals(product: Product, type: string, result: 'approved' | 'rejected', parkIds?: string[]): ApprovalRecord[] {
+export function finishApprovals(product: Product, type: string, result: 'approved' | 'rejected', parkIds?: string[], reviewer?: {actor:string;opinion:string}): ApprovalRecord[] {
   const time = new Date().toLocaleString('zh-CN', { hour12: false })
-  const opinion = result === 'rejected' ? '演示审核未通过，请核对商品资料后重新提交。' : ''
+  const opinion = reviewer?.opinion ?? (result === 'rejected' ? '演示审核未通过，请核对商品资料后重新提交。' : '')
+  const actor = reviewer?.actor || '园区运营（演示）'
   let matched = false
   const rows = (product.approvalLog || []).map(row => {
     if (row.type !== type || row.status !== '待审' || !row.events?.length || (parkIds && (!row.parkId || !parkIds.includes(row.parkId)))) return row
     matched = true
     const status = result === 'approved' ? '通过' : '驳回'
-    return { ...row, status, approver: '园区运营（演示）', reviewedAt: time, opinion, events: [...row.events, { time, action: result === 'approved' ? '审核通过' : '审核驳回', actor: '园区运营（演示）', status, ...(opinion ? { opinion } : {}) }] }
+    return { ...row, status, approver: actor, reviewedAt: time, opinion, events: [...row.events, { time, action: result === 'approved' ? '审核通过' : '审核驳回', actor, status, ...(opinion ? { opinion } : {}) }] }
   })
-  return matched ? rows : [...rows, { time, type: '演示审核', status: result === 'approved' ? '通过' : '驳回', note: '', approver: '园区运营（演示）', reviewedAt: time, opinion }]
+  return matched ? rows : [...rows, { time, type: reviewer ? type : '演示审核', status: result === 'approved' ? '通过' : '驳回', note: '', approver: actor, reviewedAt: time, opinion }]
 }

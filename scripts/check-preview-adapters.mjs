@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'vite';
+import {createPinia,setActivePinia} from 'pinia';
+const values=new Map();
+const storage={getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,String(value)),removeItem:key=>values.delete(key)};
+globalThis.localStorage=storage;globalThis.sessionStorage=storage;
+globalThis.window={setInterval:()=>0,addEventListener:()=>{},dispatchEvent:()=>{}};
+globalThis.fetch=()=>{throw new Error('独立原型不得请求后端');};
+const server=await createServer({server:{middlewareMode:true,hmr:false,ws:false},appType:'custom'});
+try {
+ setActivePinia(createPinia());
+ const {sharedRequest}=await server.ssrLoadModule('/src/api/shared.ts');
+ const {reviewDemoBrand}=await server.ssrLoadModule('/src/dev/reviewedUiApi.ts');
+ const {useSessionStore}=await server.ssrLoadModule('/src/stores/session.ts');
+ const {useProfileStore}=await server.ssrLoadModule('/src/stores/profile.ts');
+ const session=useSessionStore(),profile=useProfileStore();
+ await session.login('preview_supplier','DemoPreview123!');
+ assert.ok(session.loggedIn);
+ await assert.rejects(session.login('preview_supplier','incorrect-password'));
+ await profile.setPassword('ChangedPass123!');
+ await session.logout();
+ await session.login('preview_supplier','ChangedPass123!');
+ const team=await sharedRequest('/supplier/team');assert.equal(team.members.length,2);
+ const member=team.members.find(m=>!m.isSelf);
+ await sharedRequest('/supplier/team/members/'+member.id,{method:'PUT',body:JSON.stringify({version:member.version,role:'admin'})});
+ assert.equal((await sharedRequest('/supplier/team')).members.find(m=>m.id===member.id).role,'admin');
+ await assert.rejects(sharedRequest('/supplier/team/members/'+member.id,{method:'PUT',body:JSON.stringify({version:member.version,role:'operator'})}),/已更新/);
+ await sharedRequest('/supplier/team/invitations',{method:'POST',body:JSON.stringify({username:'demo_invitee',role:'operator'})});
+ assert.equal((await sharedRequest('/supplier/team')).invitations.length,1);
+ reviewDemoBrand('preview-brand-pending','approved');
+ assert.ok((await sharedRequest('/brands')).brands.some(b=>b.id==='preview-brand-pending'));
+ const {useSupplierOverviewStore}=await server.ssrLoadModule('/src/stores/supplierOverview.ts');
+ const overview=useSupplierOverviewStore();await overview.load();assert.ok(overview.orders.length>=3);
+ assert.ok(overview.orders.every(o=>o.items.every(i=>i.quantity>0)));
+ await assert.rejects(sharedRequest('/unsupported'),/尚未提供本地模拟/);
+ console.log('PASS: 本地登录、成员角色与版本冲突、邀请、品牌模拟审批、采购工作台订单；全程零后端请求。');
+} finally {await server.close();}

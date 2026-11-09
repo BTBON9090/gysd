@@ -10,8 +10,11 @@ import './styles/onboarding-v2.css'
 import './styles/business.css'
 import './styles/readability.css'
 
+import { initializeSharedDemo } from './sharedDemo'
+
 const app = createApp(App)
 app.use(createPinia())
+initializeSharedDemo()
 app.use(router)
 app.use(ElementPlus, { locale: zhCn })
 app.mount('#app')

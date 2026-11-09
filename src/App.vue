@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted } from 'vue'
+import { uatMode } from '@/api/uat'
 import { useAcceptanceStore } from '@/stores/acceptance'
 import { useOnboardingStore } from '@/stores/onboarding'
 import router from '@/router'
@@ -9,6 +10,7 @@ const acc = useAcceptanceStore()
 const ob = useOnboardingStore()
 
 onMounted(async () => {
+  if (uatMode) return
   await router.isReady()
   if (!localStorage.getItem('gysd-demo-entry-status')) acc.setEntryStatus(ob.status === 'approved' ? 'approved' : 'pending')
   // hash 路由：参数在 # 后，如 #/workspace?state=empty&skin=proto
@@ -32,5 +34,5 @@ onMounted(async () => {
 
 <template>
   <router-view />
-  <DevToolsDock />
+  <DevToolsDock v-if="!uatMode" />
 </template>

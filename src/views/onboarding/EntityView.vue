@@ -2,7 +2,8 @@
 import { computed, ref, onMounted, nextTick, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { User, Store, Building2, ShieldCheck, CircleAlert, ScanLine } from 'lucide-vue-next'
-import { ElButton, ElDialog, ElInput, ElOption, ElSelect } from 'element-plus'
+import { ElButton, ElDialog, ElInput, ElOption, ElSelect, ElMessage } from 'element-plus'
+import {uatMode} from '@/api/uat'
 import {
   useOnboardingStore,
   type EntityType,
@@ -23,6 +24,7 @@ const gateDialog = ref(false)
 const gateMode = ref<'blocked' | 'verify'>('blocked')
 
 onMounted(() => {
+  if(uatMode&&ob.status!=='draft'){router.replace('/onboarding/progress');return}
   if (ob.entityVerified && ob.draft.entityType !== 'personal') router.replace(`/onboarding/step/${Math.max(1, ob.maxStep)}`)
 })
 
@@ -92,9 +94,10 @@ function fillDemo() {
   errors.value = []
 }
 
-function finishGate() {
+async function finishGate() {
   gateDialog.value = false
   if (!ob.confirmEntityGate()) return
+  try{await ob.saveDraft()}catch(error){ElMessage.error(error instanceof Error?error.message:'保存失败');return}
   router.push('/onboarding/step/1')
 }
 function onGatePrimary() {
@@ -111,7 +114,7 @@ function next() {
   }
   // 固定样例仅用于演示“已入驻拦截”，不代表真实查询结果。
   const alreadyApproved = ob.applications.some((application) => application.id !== ob.activeId && application.status === 'approved' && application.draft.creditCode === ob.draft.creditCode.toUpperCase())
-  if (alreadyApproved || ob.draft.creditCode.toUpperCase() === '91310000MA1FL8K21B') {
+  if (!uatMode && (alreadyApproved || ob.draft.creditCode.toUpperCase() === '91310000MA1FL8K21B')) {
     gateMode.value = 'blocked'
     gateDialog.value = true
     return
@@ -136,7 +139,7 @@ function next() {
     <ElDialog v-model="gateDialog" class="ob-gate-dialog" width="min(480px, 92vw)" align-center :show-close="false" :close-on-click-modal="false" :append-to-body="true">
       <div class="gate-modal-heading"><div class="gate-modal-icon" :class="gateMode"><CircleAlert v-if="gateMode === 'blocked'" :size="23" /><ShieldCheck v-else :size="23" /></div>
 
-      <h2>{{ gateMode === 'blocked' ? '该主体已入驻' : '主体核验通过' }}</h2></div>
+      <h2>{{ gateMode === 'blocked' ? '该主体已入驻' : uatMode ? '主体信息格式检查通过' : '主体核验通过' }}</h2></div>
       <p v-if="gateMode === 'blocked'" class="gate-modal-desc">该主体已有入驻记录，请联系管理员开通账号。</p>
       <div class="gate-modal-subject"><span>当前主体</span><strong>{{ ob.draft.entityName }}</strong><small>{{ ob.draft.creditCode }}</small></div>
       <template #footer>

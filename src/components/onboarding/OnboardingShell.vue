@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Trash2, Save, ChevronLeft, ChevronRight, LogOut } from 'lucide-vue-next'
 import { ElButton, ElMessage, ElMessageBox } from 'element-plus'
 import { useOnboardingStore, STEPS } from '@/stores/onboarding'
 import { useMerchantChangeStore } from '@/stores/merchantChange'
 import { useAcceptanceStore } from '@/stores/acceptance'
+import { useSessionStore } from '@/stores/session'
+import { uatMode } from '@/api/uat'
 
 const props = defineProps<{
   changeMode?: boolean
@@ -24,17 +26,19 @@ const router = useRouter()
 const ob = useOnboardingStore()
 const acc = useAcceptanceStore()
 const change = useMerchantChangeStore()
+const session = useSessionStore()
 const isV2 = computed(() => acc.versionId === 'v2.0-light')
 const canGoBack = computed(() => step.value > 1 || (step.value === 1 && !props.changeMode && ob.draft.entityType === 'personal'))
 
 const showSteps = computed(() => props.showSteps ?? true)
 const showFooter = computed(() => props.showFooter ?? true)
 const step = computed(() => props.step ?? 0)
+const exiting = ref(false)
 
 const stepItems = computed(() =>
   STEPS.map((s) => ({
     ...s,
-    label: s.n === 3 && ob.draft.supplierType === 'procurement' ? '经营信息' : s.label,
+    label: s.n === 3 && (props.changeMode ? change.current()?.draft.supplierType : ob.draft.supplierType) === 'procurement' ? '经营信息' : s.label,
     status:
       step.value === 0
         ? 'wait'
@@ -50,43 +54,49 @@ const stepItems = computed(() =>
 
 async function onDeleteDraft() {
   try {
-    await ElMessageBox.confirm('删除后将清空本流程已填内容，确定删除草稿？', '删除草稿', {
+    await ElMessageBox.confirm(uatMode?'将清空当前草稿的已填内容，保留入驻类型和申请记录。确认继续？':'删除后将清空本流程已填内容，确定删除草稿？', uatMode?'清空草稿':'删除草稿', {
       type: 'warning',
       customClass: 'ob-confirm-box',
-      confirmButtonText: '删除', confirmButtonClass: 'el-button--danger',
+      confirmButtonText: uatMode?'清空':'删除', confirmButtonClass: 'el-button--danger',
       cancelButtonText: '取消',
     })
-    if (props.changeMode) { change.cancel(); router.push('/merchant'); return }
-    ob.resetDraft()
+    if (props.changeMode) { await change.cancel(); await router.push('/merchant'); return }
+    await ob.resetDraft()
     acc.setEntryStatus(ob.status === 'approved' ? 'approved' : 'pending')
-    ElMessage.success('草稿已删除')
-    router.push('/workspace')
-  } catch {
-    /* cancel */
+    ElMessage.success(uatMode?'草稿内容已清空':'草稿已删除')
+    router.push(uatMode?'/onboarding/entity':'/workspace')
+  } catch(error) {
+    if(error instanceof Error)ElMessage.error(error.message)
   }
 }
 
-function onSave() {
-  if (props.changeMode) { change.save(step.value); ElMessage.success('变更草稿已保存'); return }
-  ob.saveDraft()
+async function onSave() {
+  if (props.changeMode) { try{await change.save(step.value); ElMessage.success('变更草稿已保存')}catch(error){ElMessage.error(error instanceof Error?error.message:'保存失败')} return }
+  try{await ob.saveDraft()}catch(error){ElMessage.error(error instanceof Error?error.message:'保存失败');return}
   ElMessage.success(ob.savedAt ? `已暂存 ${ob.savedAt}` : '已暂存')
 }
 
-function onExit() {
-  if (props.changeMode) { change.save(step.value); router.push('/merchant'); return }
-  ob.saveDraft()
-  ElMessage.success('已退出入驻，当前资料已保留')
-  router.push('/workspace')
+async function onExit() {
+  if (props.changeMode) { try{await change.save(step.value); await router.push('/merchant')}catch(error){ElMessage.error(error instanceof Error?error.message:'保存失败')} return }
+  if(exiting.value)return
+  exiting.value=true
+  try{
+    const discarded=uatMode&&await ob.discardEmptyDraft()
+    if(!discarded)await ob.saveDraft()
+    ElMessage.success(discarded?'已退出入驻，空白草稿已移除':'已退出入驻，当前资料已保留')
+    await router.push(uatMode&&!session.canManageSupplier?'/onboarding/start':'/workspace')
+  }catch(error){ElMessage.error(error instanceof Error?error.message:'退出失败，请稍后重试')}
+  finally{exiting.value=false}
 }
 
-function onPrev() {
-  if (props.changeMode) { change.save(Math.max(1, step.value - 1)); return }
+async function onPrev() {
+  if (props.changeMode) { try{await change.save(Math.max(1, step.value - 1))}catch(error){ElMessage.error(error instanceof Error?error.message:'保存失败')} return }
   if (step.value > 1) {
     router.push(`/onboarding/step/${step.value - 1}`)
   } else if (route.path.startsWith('/onboarding/step/') && ob.draft.entityType === 'personal') {
     router.push('/onboarding/entity')
   } else if (route.path.startsWith('/onboarding/step/')) {
-    ElMessage.info('主体已核验，如需更换主体请删除草稿后重新申请')
+    ElMessage.info(uatMode?'如需更换主体，请清空当前草稿后重新填写':'主体已核验，如需更换主体请删除草稿后重新申请')
   } else if (route.path.startsWith('/onboarding/entity')) {
     router.push('/workspace')
   } else {
@@ -113,7 +123,7 @@ function onNext() {
             process: s.n === step,
             clickable: (changeMode || ob.maxStep >= s.n) && s.n !== step,
           }"
-          @click="changeMode ? change.save(s.n) : ob.maxStep >= s.n && s.n !== step && router.push(`/onboarding/step/${s.n}`)"
+          @click="changeMode ? change.save(s.n).catch((error: Error) => ElMessage.error(error.message)) : ob.maxStep >= s.n && s.n !== step && router.push(`/onboarding/step/${s.n}`)"
         >
           <span class="step-dot">
             <template v-if="s.n < step">✓</template>
@@ -126,6 +136,7 @@ function onNext() {
     </div>
 
     <main class="ob-main" :class="{ 'no-steps': !showSteps }">
+      <p v-if="uatMode && ob.cloudError" class="ob-save-error" role="alert">{{ ob.cloudError }}<ElButton text type="primary" @click="onSave">重试保存</ElButton></p>
       <div v-if="title" class="ob-page-head">
         <div class="ob-title-line"><h1>{{ title }}</h1><slot name="header-actions" /></div>
 
@@ -136,13 +147,13 @@ function onNext() {
     <footer v-if="showFooter" class="ob-footer">
       <div class="ob-footer-inner ob-footer-v2">
         <div class="ob-footer-left">
-          <button class="save-link exit-link" type="button" @click="onExit"><LogOut :size="15" /> {{ changeMode ? '返回商户档案' : '退出入驻' }}</button>
+          <button class="save-link exit-link" type="button" :disabled="exiting" @click="onExit"><LogOut :size="15" /> {{ changeMode ? '返回商户档案' : '退出入驻' }}</button>
           <button v-if="changeMode || ob.status === 'draft'" class="save-link" type="button" @click="onSave"><Save :size="15" /> 暂存草稿</button>
-          <button v-if="changeMode || ob.status === 'draft'" class="save-link delete-link" type="button" @click="onDeleteDraft"><Trash2 :size="15" /> 删除草稿</button>
+          <button v-if="changeMode || ob.status === 'draft'" class="save-link delete-link" type="button" @click="onDeleteDraft"><Trash2 :size="15" /> {{uatMode?'清空草稿':'删除草稿'}}</button>
         </div>
         <div class="ob-footer-right">
           <ElButton v-if="canGoBack" class="prev-btn" @click="onPrev"><ChevronLeft :size="15" /> 上一步</ElButton>
-          <ElButton type="primary" class="next-btn" :disabled="nextDisabled" @click="onNext">{{ step === 5 ? (changeMode ? '提交运营审核' : '提交入驻') : '下一步' }} <ChevronRight :size="15" /></ElButton>
+          <ElButton type="primary" class="next-btn" :disabled="nextDisabled || ob.saving || change.busy" :loading="ob.saving || change.busy" @click="onNext">{{ step === 5 ? (changeMode ? '提交运营审核' : '提交入驻') : '下一步' }} <ChevronRight :size="15" /></ElButton>
         </div>
       </div>
     </footer>
@@ -150,6 +161,7 @@ function onNext() {
 </template>
 
 <style scoped>
+.ob-save-error{display:flex;align-items:center;gap:8px;padding:10px 12px;background:#fff1f0;color:#a63b32;border-radius:8px;font-size:13px}
 .ob {
   min-width: 0;
   min-height: 100%;

@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, ref } from 'vue'
+import { uatMode } from '@/api/uat'
+import { useSessionStore } from '@/stores/session'
+import { useOnboardingStore } from '@/stores/onboarding'
 import { useAcceptanceStore } from '@/stores/acceptance'
 import WorkspaceReady from '@/components/workspace/WorkspaceReady.vue'
 import WorkspaceSkeleton from '@/components/workspace/WorkspaceSkeleton.vue'
@@ -11,14 +14,17 @@ import TypeSelectView from '@/views/onboarding/TypeSelectView.vue'
 defineProps<{ pageTitle?: string }>()
 
 const acc = useAcceptanceStore()
-const skin = computed(() => (acc.isPrototypeSkin ? 'proto' : 'live'))
+const session=useSessionStore(),ob=useOnboardingStore(),loading=ref(uatMode),error=ref('')
+async function load(){loading.value=true;error.value='';try{await ob.loadCloud()}catch(e){error.value=e instanceof Error?e.message:'入驻资料读取失败'}finally{loading.value=false}}
+onMounted(()=>{if(uatMode)void load()})
+const skin = computed(() => (!uatMode && acc.isPrototypeSkin ? 'proto' : 'live'))
 </script>
 
 <template>
   <div class="workspace" :class="[`skin-${skin}`, `state-${acc.dataState}`]">
-    <TypeSelectView v-if="acc.entryStatus === 'pending'" />
+    <WorkspaceSkeleton v-if="uatMode && loading"/><div v-else-if="uatMode && error" class="biz-empty"><h3>资料读取失败</h3><p>{{error}}</p><button class="el-button" @click="load">重新读取</button></div><TypeSelectView v-else-if="uatMode ? !session.canManageSupplier : acc.entryStatus === 'pending'" />
     <!-- 原型参考版：灰阶回退，便于版本对比 -->
-    <WorkspaceProto v-else-if="acc.isPrototypeSkin" />
+    <WorkspaceProto v-else-if="!uatMode && acc.isPrototypeSkin" />
     <template v-else>
       <WorkspaceSkeleton v-if="acc.dataState === 'loading'" />
       <WorkspaceEmpty v-else-if="acc.dataState === 'empty'" />

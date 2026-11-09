@@ -6,8 +6,11 @@ import { navMenus } from '@/composables/useNavMenus'
 import { useAcceptanceStore } from '@/stores/acceptance'
 import { useOnboardingStore } from '@/stores/onboarding'
 import { Package } from 'lucide-vue-next'
+import { uatMode } from '@/api/uat'
+import { useSessionStore } from '@/stores/session'
 
 const route = useRoute()
+const session = useSessionStore()
 const acc = useAcceptanceStore()
 const onboarding = useOnboardingStore()
 const collapsed = defineModel<boolean>('collapsed', { default: false })
@@ -19,11 +22,12 @@ const activePath = computed(() => {
   if (route.path.startsWith('/procurement/orders')) return '/procurement/orders'
   return route.path
 })
-const rootItems = computed(() => acc.entryStatus === 'pending'
-  ? navMenus.filter(item => item.key === 'workspace' || item.key === 'settings').map(item => item.key === 'settings' ? { ...item, children: item.children?.filter(child => child.key === 'settings-profile') } : item)
-  : onboarding.draft.supplierType === 'procurement'
-    ? navMenus.map(item => item.key === 'service' ? { ...item, key: 'product', label: '商品管理', path: '/product', icon: Package } : item.key === 'order' ? { ...item, path: '/procurement/orders' } : item)
-    : navMenus)
+const availableMenus = computed(() => navMenus.map(item => item.key === 'settings' ? {...item, children:item.children?.filter(child => (uatMode && session.user?.supplierRole === 'operator' && child.key === 'settings-member') ? false : true)} : item))
+const rootItems = computed(() => (uatMode ? !session.canManageSupplier : acc.entryStatus === 'pending')
+  ? availableMenus.value.filter(item => item.key === 'workspace' || item.key === 'settings').map(item => item.key === 'settings' ? { ...item, children: item.children?.filter(child => child.key === 'settings-profile' || (uatMode && child.key === 'settings-invitations')) } : item)
+  : (uatMode ? session.currentSupplier?.supplierType !== 'service' : onboarding.draft.supplierType === 'procurement')
+    ? availableMenus.value.map(item => item.key === 'service' ? { ...item, key: 'product', label: '商品管理', path: '/product', icon: Package } : item.key === 'order' ? { ...item, path: '/procurement/orders' } : item)
+    : availableMenus.value)
 </script>
 
 <template>

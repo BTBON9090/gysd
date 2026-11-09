@@ -15,7 +15,11 @@ const files = computed(() => [
   { key: 'extra', title: '补充资质', group: 'services', uploaded: !!props.draft.extraCerts, show: true },
   { key: 'coop', title: '服务商入驻合作协议', group: 'basic', uploaded: props.draft.coopUploaded, show: true },
   { key: 'split', title: '支付分账协议', group: 'basic', uploaded: props.draft.splitUploaded, show: true },
-].filter(file => file.show && (!props.group || (props.group === 'allQualifications' ? file.group !== 'basic' : file.group === props.group))).map(file => ({ ...file, document: props.draft.documents?.[file.key] })))
+].map(file=>({...file,document:props.draft.documents?.[file.key]})).concat(
+  (props.draft.brands||[]).filter(item=>item.document).map(item=>({key:'brand-'+item.id,title:'品牌证明 · '+item.name,group:'qualifications',uploaded:true,show:true,document:{source:item.document,name:item.documentName}})),
+  (props.draft.businessQualifications||[]).filter(item=>item.document).map(item=>({key:'qualification-'+item.id,title:item.type||'经营资质',group:'qualifications',uploaded:true,show:true,document:{source:item.document,name:item.documentName}})),
+  (props.draft.brandApplications||[]).filter(item=>item.image).map((item,index)=>({key:'brand-application-'+index,title:'品牌资料 · '+item.name,group:'qualifications',uploaded:true,show:true,document:{source:item.image,name:item.imageName}})),
+).filter(file => file.show && (!props.group || (props.group === 'allQualifications' ? file.group !== 'basic' : file.group === props.group))))
 const preview = ref({ open: false, title: '', fileName: '', src: '', kind: 'image' as 'image' | 'pdf' | 'text' })
 async function open(file: typeof files.value[number]) {
   if (!file.document) return

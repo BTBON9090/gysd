@@ -1,21 +1,29 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
-import { ElButton, ElDialog, ElInput, ElMessage } from 'element-plus'
+import { computed, reactive, ref, onMounted, watch } from 'vue'
+import { ElButton, ElDialog, ElInput, ElMessage, ElMessageBox } from 'element-plus'
 import { Eye, Pencil, Store, Trash2 } from 'lucide-vue-next'
 import { clone, useCommerceStore, type Shop } from '@/stores/commerce'
-import { saveDemoImage } from '@/utils/demoMedia'
+import { isDemoImageSource, saveDemoImage } from '@/utils/demoMedia'
+import { uatMode } from '@/api/uat'
+import { sharedMode } from '@/api/shared'
 import MediaUploadTile from '@/components/commerce/MediaUploadTile.vue'
 import DemoImage from '@/components/commerce/DemoImage.vue'
 import ShopPreview from '@/components/commerce/ShopPreview.vue'
+import { useSessionStore } from '@/stores/session'
 
 const c = useCommerceStore()
+const session = useSessionStore()
+const canEditShop = computed(() => !uatMode || (session.canManageSupplier && session.user?.supplierRole !== 'operator'))
+const loading=ref(uatMode),saving=ref(false),loadError=ref('')
+async function reloadShop(confirm=false){if(!uatMode)return;if(confirm){try{await ElMessageBox.confirm('重新读取会替换表单中未保存的内容，确认继续？','重新读取店铺资料',{confirmButtonText:'重新读取',cancelButtonText:'取消'})}catch{return}}loading.value=true;loadError.value='';try{await c.refreshShop();Object.assign(form,visibleShop(c.data.shop));editing.value=canEditShop.value && !c.data.shop.savedAt}catch(e){loadError.value=e instanceof Error?e.message:'店铺资料读取失败'}finally{loading.value=false}}
+onMounted(()=>reloadShop())
 function visibleShop(shop: Shop): Shop {
-  const usable = (source: string) => /^(local-image:|data:image\/|blob:|https?:\/)/.test(source)
-  return { ...clone(shop), logo: usable(shop.logo) ? shop.logo : '', introImages: shop.introImages.filter(usable), teamImages: shop.teamImages.filter(usable) }
+  return { ...clone(shop), logo: isDemoImageSource(shop.logo) ? shop.logo : '', introImages: shop.introImages.filter(isDemoImageSource), teamImages: shop.teamImages.filter(isDemoImageSource) }
 }
 const form = reactive<Shop>(visibleShop(c.data.shop))
 const savedPreview = computed(() => visibleShop(c.data.shop))
-const editing = ref(!c.data.shop.savedAt)
+const editing = ref(canEditShop.value && !c.data.shop.savedAt)
+watch(canEditShop, allowed => { if (!allowed) editing.value = false })
 const previewVisible = ref(false)
 const uploading = ref(false)
 const errors = reactive({ name: '', intro: '' })
@@ -28,9 +36,9 @@ async function addFiles(event: Event, kind: 'logo' | 'introImages' | 'teamImages
   const input = event.target as HTMLInputElement
   const files = Array.from(input.files || [])
   input.value = ''
-  const maxBytes = (kind === 'logo' ? 5 : 10) * 1024 * 1024
-  const valid = files.filter(file => file.type.startsWith('image/') && file.size <= maxBytes)
-  if (valid.length !== files.length) ElMessage.error(`仅支持图片，单张不超过 ${kind === 'logo' ? 5 : 10}MB`)
+  const maxMB = sharedMode ? 4 : kind === 'logo' ? 5 : 10
+  const valid = files.filter(file => ['image/jpeg', 'image/png', 'image/webp'].includes(file.type) && file.size <= maxMB * 1024 * 1024)
+  if (valid.length !== files.length) ElMessage.error(`仅支持 JPG、PNG、WebP，单张不超过 ${maxMB}MB`)
   const available = kind === 'logo' ? 1 : Math.max(0, 6 - form[kind].length)
   if (valid.length > available) ElMessage.warning('每组最多上传 6 张图片')
   if (!available || !valid.length) return
@@ -39,17 +47,20 @@ async function addFiles(event: Event, kind: 'logo' | 'introImages' | 'teamImages
     const sources = await Promise.all(valid.slice(0, available).map(saveDemoImage))
     if (kind === 'logo') form.logo = sources[0]
     else form[kind].push(...sources)
-  } catch { ElMessage.error('图片保存失败，请重试') }
+  } catch(error) { ElMessage.error(error instanceof Error ? error.message : '图片保存失败，请重试') }
   finally { uploading.value = false }
 }
-function save() {
+async function save() {
+  if (uploading.value || saving.value || loading.value) return
   errors.name = form.name.trim() && form.name.length <= 60 ? '' : '请填写 1–60 字店铺名称'
   errors.intro = form.intro.trim() && form.intro.length <= 500 ? '' : '请填写 1–500 字店铺介绍'
   if (errors.name || errors.intro) return
-  c.saveShop(form)
+  saving.value=true
+  try { await c.saveShop(form)
   Object.assign(form, clone(c.data.shop))
   editing.value = false
   ElMessage.success('店铺资料已保存')
+  }catch(e){ElMessage.error(e instanceof Error?e.message:'保存失败')}finally{saving.value=false}
 }
 function edit() { Object.assign(form, visibleShop(c.data.shop)); editing.value = true }
 function cancelEdit() { Object.assign(form, visibleShop(c.data.shop)); editing.value = false }
@@ -59,12 +70,13 @@ function cancelEdit() { Object.assign(form, visibleShop(c.data.shop)); editing.v
   <div class="biz-page shop-page">
     <header class="biz-head shop-head">
       <div class="shop-heading"><span class="shop-heading-icon"><Store :size="24" /></span><div><h1>店铺资料</h1></div></div>
-      <div class="biz-actions"><template v-if="editing"><ElButton @click="previewVisible = true"><Eye :size="15" /> 预览效果</ElButton><ElButton v-if="c.data.shop.savedAt" @click="cancelEdit">取消编辑</ElButton><ElButton type="primary" :disabled="uploading" @click="save">保存资料</ElButton></template><ElButton v-else type="primary" @click="edit"><Pencil :size="15" /> 编辑资料</ElButton></div>
+      <div class="biz-actions"><ElButton v-if="uatMode" :loading="loading" @click="reloadShop(true)">重新读取</ElButton><template v-if="editing"><ElButton @click="previewVisible = true"><Eye :size="15" /> 预览效果</ElButton><ElButton v-if="c.data.shop.savedAt" @click="cancelEdit">取消编辑</ElButton><ElButton type="primary" :disabled="uploading || loading || !!loadError || c.shopConflict" :loading="saving" @click="save">保存资料</ElButton></template><ElButton v-else-if="canEditShop" type="primary" @click="edit"><Pencil :size="15" /> 编辑资料</ElButton></div>
     </header>
 
-    <template v-if="editing">
+    <p v-if="!canEditShop" class="biz-note">当前角色可查看店铺资料，修改请联系供应商管理员。</p><p v-if="loadError" role="alert" class="biz-note warn">{{loadError}}</p><p v-if="loading" role="status">正在加载店铺资料…</p>
+    <template v-if="editing && !loading && !loadError">
       <section class="shop-edit-section">
-        <div class="shop-identity-form"><div class="logo-field"><span class="shop-label">店铺 Logo</span><div class="logo-editor"><MediaUploadTile :source="form.logo" label="添加 Logo" :disabled="uploading" @change="addFiles($event, 'logo')" /><div class="logo-guidance"><small>选填 · JPG、PNG、WebP<br />图片不超过 5MB，建议使用方形图片</small><ElButton v-if="form.logo" size="small" :disabled="uploading" @click="form.logo = ''"><Trash2 :size="13" />移除 Logo</ElButton></div></div></div><label class="biz-field shop-name" :class="{ error: errors.name }"><span>店铺名称 <b class="required">*</b></span><ElInput v-model="form.name" maxlength="60" show-word-limit placeholder="填写店铺名称" @input="errors.name = ''" /><small v-if="errors.name">{{ errors.name }}</small></label></div>
+        <div class="shop-identity-form"><div class="logo-field"><span class="shop-label">店铺 Logo</span><div class="logo-editor"><MediaUploadTile :source="form.logo" label="添加 Logo" :disabled="uploading" @change="addFiles($event, 'logo')" /><div class="logo-guidance"><small>选填 · JPG、PNG、WebP<br />图片不超过 {{ sharedMode ? 4 : 5 }}MB，建议使用方形图片</small><ElButton v-if="form.logo" size="small" :disabled="uploading" @click="form.logo = ''"><Trash2 :size="13" />移除 Logo</ElButton></div></div></div><label class="biz-field shop-name" :class="{ error: errors.name }"><span>店铺名称 <b class="required">*</b></span><ElInput v-model="form.name" maxlength="60" show-word-limit placeholder="填写店铺名称" @input="errors.name = ''" /><small v-if="errors.name">{{ errors.name }}</small></label></div>
       </section>
 
       <section class="shop-edit-section"><label class="biz-field" :class="{ error: errors.intro }"><span>介绍内容 <b class="required">*</b></span><ElInput v-model="form.intro" type="textarea" :rows="3" maxlength="500" show-word-limit placeholder="介绍店铺服务内容和擅长领域" @input="errors.intro = ''" /><small v-if="errors.intro">{{ errors.intro }}</small></label></section>
@@ -74,7 +86,7 @@ function cancelEdit() { Object.assign(form, visibleShop(c.data.shop)); editing.v
       </section>
 
     </template>
-    <div v-else class="shop-saved"><div class="saved-heading"><span>最近保存 {{ c.data.shop.savedAt?.slice(0, 10) }}</span></div><ShopPreview :shop="savedPreview" /></div>
+    <div v-else-if="!loading && !loadError" class="shop-saved"><div class="saved-heading"><span>最近保存 {{ c.data.shop.savedAt?.slice(0, 10) }}</span></div><ShopPreview :shop="savedPreview" /></div>
 
     <ElDialog v-model="previewVisible" title="店铺展示预览" width="min(860px, 90vw)" append-to-body><ShopPreview :shop="form" /><template #footer><ElButton @click="previewVisible = false">返回编辑</ElButton></template></ElDialog>
   </div>

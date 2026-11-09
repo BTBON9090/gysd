@@ -4,7 +4,8 @@ import { createServer } from 'vite'
 import { createPinia, setActivePinia } from 'pinia'
 const storage = new Map()
 globalThis.localStorage = { getItem: k=>storage.get(k)??null, setItem:(k,v)=>storage.set(k,String(v)), removeItem:k=>storage.delete(k) }
-const vite = await createServer({server:{middlewareMode:true},appType:'custom'})
+globalThis.sessionStorage = globalThis.localStorage
+const vite = await createServer({server:{middlewareMode:true,hmr:false,ws:false},appType:'custom'})
 try {
   const {useOnboardingStore} = await vite.ssrLoadModule('/src/stores/onboarding.ts')
   const {useMerchantChangeStore} = await vite.ssrLoadModule('/src/stores/merchantChange.ts')

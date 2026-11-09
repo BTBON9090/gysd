@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, nextTick, onBeforeUnmount } from 'vue'
+import { computed, ref, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Building,
@@ -24,9 +24,12 @@ import {
   ElSelect,
   ElTag,
 } from 'element-plus'
+import { useFittingTags } from '@/composables/useFittingTags'
 import { useOnboardingStore } from '@/stores/onboarding'
 import { useMerchantChangeStore } from '@/stores/merchantChange'
+import { useSessionStore } from '@/stores/session'
 import { saveDemoDocument } from '@/utils/demoMedia'
+import { uatMode } from '@/api/uat'
 import MerchantDocuments from '@/components/onboarding/MerchantDocuments.vue'
 import { useAcceptanceStore } from '@/stores/acceptance'
 import OnboardingShell from '@/components/onboarding/OnboardingShell.vue'
@@ -40,32 +43,45 @@ const router = useRouter()
 const ob = useOnboardingStore()
 const acc = useAcceptanceStore()
 const change = useMerchantChangeStore()
-if (props.changeMode && !change.current()) change.start()
+const session=useSessionStore()
+const initialScope=session.supplierScope
+watch(()=>session.supplierScope, scope=>{if(props.changeMode && uatMode && scope!==initialScope){ElMessage.warning('供应商已切换，请重新打开商户档案');void router.replace('/merchant')}})
+function onDraftChange(){if(!props.changeMode)ob.persist()}
+if (props.changeMode && !change.current() && !uatMode) void change.start()
 const d = props.changeMode ? (change.current()?.draft || ob.draft) : ob.draft
+const uploads=ref(0)
+const documentFlags={license:'licenseUploaded',idFront:'idFront',idBack:'idBack',bank:'bankUploaded',coop:'coopUploaded',split:'splitUploaded'} as const
 async function saveDocument(key: string, file?: File) {
   if (!file) return
+  const ownerId=ob.ownerId,applicationId=ob.activeId,scope=session.supplierScope
+  uploads.value++
   try {
     const source = await saveDemoDocument(file)
+    if(uatMode&&(ownerId!==ob.ownerId||applicationId!==ob.activeId||scope!==session.supplierScope))throw new Error('账号或申请已变化，请重新上传')
     d.documents = { ...d.documents, [key]: { source, name: file.name } }
     if (key === 'extra') d.extraCerts = file.name
     if (key === 'coop') d.coopFileName = file.name
     if (key === 'split') d.splitFileName = file.name
-    ob.persist()
-  } catch { ElMessage.error('文件保存失败，请重新上传') }
+    const flag=documentFlags[key as keyof typeof documentFlags]
+    if(flag)d[flag]=true
+    if(props.changeMode) await change.save(step.value); else if(uatMode)await ob.saveDraft();else onDraftChange()
+  } catch(error) { if(uatMode)throw error;ElMessage.error('文件保存失败，请重新上传') }
+  finally{uploads.value--}
 }
 function removeDocument(key: string) {
   if (d.documents) delete d.documents[key]
   if (key === 'coop') d.coopFileName = ''
   if (key === 'split') d.splitFileName = ''
   if (key === 'extra') d.extraCerts = ''
-  ob.persist()
+  const flag=documentFlags[key as keyof typeof documentFlags]
+  if(flag)d[flag]=false
+  onDraftChange()
 }
 
 const step = computed(() => Math.min(5, Math.max(1, (props.changeMode ? change.current()?.step : Number(route.params.n)) || 1)))
 const errors = ref<string[]>([])
 const regionField = ref<HTMLElement | null>(null)
-const regionTagLimit = ref(4)
-let regionObserver: ResizeObserver | null = null
+const regionTagLimit = useFittingTags(regionField, () => d.serviceCities)
 const preview = ref({ open: false, title: '', fileName: '', kind: 'image' as 'image' | 'pdf' | 'text', src: '' })
 
 function openPreview(title: string, fileName: string, kind: 'image' | 'pdf' | 'text' = 'image', src = '') {
@@ -83,6 +99,7 @@ function downloadDemoTemplate(name: string) {
 }
 
 function demoFill(n: number) {
+  if(props.changeMode && uatMode){ElMessage.warning('档案变更请填写实际资料');return}
   ob.fillDemoStep(n, d)
   ElMessage.success(n === 5 ? '演示数据已填满，请核对后提交' : `第 ${n} 步演示数据已填入`)
   errors.value = []
@@ -118,11 +135,13 @@ watch(
   { immediate: true },
 )
 
-const parks = [
+const demoParks = [
   '上海临港新片区智能制造产业园',
   '上海临港新片区滴水湖金融湾',
   '郑州航空港经济综合实验区',
 ]
+const parks=computed(()=>uatMode?ob.parks.map(park=>park.name):demoParks)
+function selectPark(){d.parkId=ob.parks.find(park=>park.name===d.park)?.id;onDraftChange()}
 
 const industries = [
   '信息技术与软件服务',
@@ -144,69 +163,50 @@ const regionOptions = [
   { value: '四川省', label: '四川省', children: [{ value: '成都市', label: '成都市' }] },
 ]
 const selectedRegions = computed(() => d.serviceCities.map(value => value.split(' / ')))
-function updateRegionTagLimit() {
-  if (!regionField.value) return
-  const available = Math.max(0, regionField.value.clientWidth - 80)
-  let used = 0
-  let count = 0
-  for (const city of d.serviceCities) {
-    const tagWidth = city.length * 10 + 28
-    if (used + tagWidth > available) break
-    used += tagWidth + 6
-    count += 1
-  }
-  regionTagLimit.value = Math.max(1, count)
-}
-watch([step, () => d.serviceCities.length], async ([n]) => {
-  regionObserver?.disconnect()
-  if (n !== 3) return
-  await nextTick()
-  updateRegionTagLimit()
-  if (regionField.value) {
-    regionObserver = new ResizeObserver(updateRegionTagLimit)
-    regionObserver.observe(regionField.value)
-  }
-}, { immediate: true })
-onBeforeUnmount(() => regionObserver?.disconnect())
 function onRegionChange(value: unknown) {
   d.serviceCities = (value as string[][]).map(path => path.join(' / '))
-  ob.persist()
-  nextTick(updateRegionTagLimit)
+  onDraftChange()
 }
 
 const skillsPool = ['短视频剪辑', '企业注册', 'RPA 开发', '仓储配送', '薪税筹划', 'ISO 认证']
 
 async function next() {
+  if(uploads.value||ob.saving)return
   const errs = ob.validateStep(step.value, d)
   errors.value = errs
   if (errs.length) {
     if (step.value === 5) {
       const invalidStep = [1, 2, 3, 4].find(n => ob.validateStep(n, d).length)
       if (invalidStep) {
-        if (props.changeMode) change.save(invalidStep)
+        if (props.changeMode) await change.save(invalidStep)
         else await router.push(`/onboarding/step/${invalidStep}`)
         await nextTick()
         errors.value = ob.validateStep(invalidStep, d)
       }
     }
     await nextTick()
-    requestAnimationFrame(() => document.querySelector('.field.has-error, .inline-error')?.scrollIntoView({ block: 'center', behavior: 'smooth' }))
+    const firstError = errors.value[0]
+    ElMessage.warning(firstError === '请上传品牌授权证明' ? '请编辑品牌并上传授权证明后继续' : firstError || '请检查并完善当前页面信息')
+    requestAnimationFrame(() => document.querySelector('.field.has-error, .inline-error, .business-card .error')?.scrollIntoView({ block: 'center', behavior: 'smooth' }))
     return
   }
   if (props.changeMode) {
-    if (step.value < 5) change.save(step.value + 1)
-    else if (change.submit()) { ElMessage.success('变更已提交，等待运营审核'); router.push('/merchant') }
+    try { if (step.value < 5) await change.save(step.value + 1)
+    else if (await change.submit()) { ElMessage.success('变更已提交，等待运营审核'); await router.push('/merchant') } } catch(error) { ElMessage.error(error instanceof Error?error.message:'保存失败，请重试') }
     return
   }
-  ob.markStep(step.value + 1)
+  try {
+  ob.markStep(Math.min(5,step.value + 1))
   if (step.value >= 5) {
-    if (!ob.submit()) return
+    if (!await ob.submit()) return
     acc.setEntryStatus('pending')
     ElMessage.success('已提交，等待园区审核')
     router.push('/onboarding/progress')
     return
   }
+  await ob.saveDraft()
   router.push(`/onboarding/step/${step.value + 1}`)
+  }catch(error){ElMessage.error(error instanceof Error?error.message:'保存失败，请重试')}
 }
 
 function fieldError(message: string) {
@@ -254,6 +254,7 @@ const meta = computed(() => {
     :subtitle="meta.subtitle"
     :show-steps="true"
     :show-footer="true"
+    :next-disabled="uploads > 0 || ob.saving"
     @next="next"
   >
     <template #header-actions><button class="card-demo" type="button" @click="demoFill(step)"><ScanLine :size="13" />{{ step === 5 ? '一键填满' : '演示填入' }}</button></template>
@@ -273,7 +274,7 @@ const meta = computed(() => {
           <div class="form-grid">
             <div class="field span-2" :class="{ 'has-error': fieldError('请选择申请入驻园区') }">
               <label>申请入驻园区 <em>*</em></label>
-              <ElSelect v-model="d.park" :disabled="changeMode" filterable placeholder="搜索并选择园区" style="width: 100%" @change="ob.persist">
+              <ElSelect v-model="d.park" :disabled="changeMode" filterable placeholder="搜索并选择园区" style="width: 100%" @change="selectPark">
                 <ElOption v-for="p in parks" :key="p" :label="p" :value="p" />
               </ElSelect>
               <span v-if="fieldError('请选择申请入驻园区')" class="field-error">请选择申请入驻园区</span>
@@ -290,7 +291,7 @@ const meta = computed(() => {
                 <ElButton v-if="d.entityType === 'personal' && !changeMode" size="small" text type="primary" @click="router.push('/onboarding/entity')">
                   修改主体
                 </ElButton>
-                <span v-else class="field-help">已核验，主体信息不可修改</span>
+                <span v-else class="field-help">{{ uatMode ? '已完成格式检查' : '已核验，主体信息不可修改' }}</span>
               </div>
             </div>
 
@@ -308,35 +309,35 @@ const meta = computed(() => {
 
             <div class="field" :class="{ 'has-error': fieldError('请填写服务商名称') }">
               <label>{{ d.supplierType === 'procurement' ? '供应商名称' : '服务商名称' }} <em>*</em></label>
-              <ElInput v-model="d.serviceName" placeholder="请填写对外展示名称" @change="ob.persist" />
+              <ElInput v-model="d.serviceName" placeholder="请填写对外展示名称" @change="onDraftChange" />
               <span v-if="fieldError('请填写服务商名称')" class="field-error">请填写服务商名称</span>
             </div>
             <div class="field" :class="{ 'has-error': fieldError('请选择所属行业') }">
               <label>所属行业 <em>*</em></label>
-              <ElSelect v-model="d.industry" placeholder="请选择行业" style="width: 100%" @change="ob.persist">
+              <ElSelect v-model="d.industry" placeholder="请选择行业" style="width: 100%" @change="onDraftChange">
                 <ElOption v-for="i in industries" :key="i" :label="i" :value="i" />
               </ElSelect>
               <span v-if="fieldError('请选择所属行业')" class="field-error">请选择所属行业</span>
             </div>
             <div class="field" :class="{ 'has-error': fieldError('注册手机号格式不正确') }">
-              <label>注册手机号</label>
-              <ElInput v-model="d.mobile" disabled />
-              <span v-if="fieldError('注册手机号格式不正确')" class="field-error">注册手机号格式不正确，请返回主体核验后重试</span>
+              <label>{{ uatMode ? '登记手机号' : '注册手机号' }}</label>
+              <ElInput v-model="d.mobile" :disabled="!uatMode" maxlength="11" @change="onDraftChange" />
+              <span v-if="fieldError('注册手机号格式不正确')" class="field-error">请填写正确的 11 位手机号</span>
             </div>
             <div class="field" :class="{ 'has-error': fieldError('请填写联系人姓名') }">
               <label>联系人姓名 <em>*</em></label>
-              <ElInput v-model="d.contactName" placeholder="请填写" @change="ob.persist" />
+              <ElInput v-model="d.contactName" placeholder="请填写" @change="onDraftChange" />
               <span v-if="fieldError('请填写联系人姓名')" class="field-error">请填写联系人姓名</span>
             </div>
             <div class="field" :class="{ 'has-error': fieldError('请填写正确的联系人手机号') }">
               <label>联系人手机号 <em>*</em></label>
-              <ElInput v-model="d.contactMobile" maxlength="11" placeholder="11 位手机号" @change="ob.persist" />
+              <ElInput v-model="d.contactMobile" maxlength="11" placeholder="11 位手机号" @change="onDraftChange" />
               <span v-if="fieldError('请填写正确的联系人手机号')" class="field-error">请填写正确的联系人手机号</span>
             </div>
 
             <div class="field" :class="{ 'has-error': fieldError('请填写正确邮箱') }">
               <label>邮箱 <em>*</em></label>
-              <ElInput v-model="d.email" placeholder="接收入驻结果通知" @change="ob.persist" />
+              <ElInput v-model="d.email" placeholder="接收入驻结果通知" @change="onDraftChange" />
               <span v-if="fieldError('请填写正确邮箱')" class="field-error">请填写正确邮箱</span>
             </div>
           </div>
@@ -362,20 +363,20 @@ const meta = computed(() => {
             <header class="doc-head">
               <div class="doc-title">
                 <strong>营业执照</strong>
-                <p>上传原件或扫描件，支持一键读取</p>
+                <p>{{ uatMode ? '上传原件或扫描件，单个文件不超过 4MB' : '上传原件或扫描件，支持一键读取' }}</p>
               </div>
               <ElTag class="doc-state" :type="d.licenseUploaded ? 'success' : 'info'" :effect="d.licenseUploaded ? 'dark' : 'light'" size="small">
                 {{ d.licenseUploaded ? '已上传' : '待上传' }}
               </ElTag>
             </header>
-            <UploadCard :document="d.documents?.license"
+            <UploadCard :document="d.documents?.license" :upload-handler="uatMode ? (file: File) => saveDocument('license', file) : undefined"
               v-model="d.licenseUploaded"
               title="点击上传营业执照"
               hint="JPG / PNG / PDF"
               ocr-label="识别并回填"
               @ocr="ob.fillDemoLicense(d)"
               @preview="(u?: string, n?: string) => openPreview('营业执照', n || 'license-front.png', 'image', u || '')"
-            @upload="(file?: File) => saveDocument('license', file)" @remove="removeDocument('license')" />
+            @upload="(file?: File) => !uatMode && saveDocument('license', file)" @remove="removeDocument('license')" />
             <span v-if="fieldError('请上传营业执照')" class="field-error inline-error">请上传营业执照</span>
             <div class="fill-box">
               <div class="fill-box-head">
@@ -393,43 +394,43 @@ const meta = computed(() => {
                   </div>
                   <div class="field" :class="{ 'has-error': fieldError('请填写营业执照法人姓名') || fieldError('营业执照法人姓名须与身份证姓名一致') }">
                     <label>法定代表人 <em>*</em></label>
-                    <ElInput v-model="d.licenseLegalPerson" placeholder="请填写" @change="ob.persist" />
+                    <ElInput v-model="d.licenseLegalPerson" placeholder="请填写" @change="onDraftChange" />
                     <span v-if="fieldError('请填写营业执照法人姓名')" class="field-error">请填写营业执照法人姓名</span><span v-if="fieldError('营业执照法人姓名须与身份证姓名一致')" class="field-error">营业执照法人姓名须与身份证姓名一致</span>
                   </div>
                   <div class="field">
                     <label>注册资本</label>
-                    <ElInput v-model="d.regCapital" placeholder="请填写" @change="ob.persist" />
+                    <ElInput v-model="d.regCapital" placeholder="请填写" @change="onDraftChange" />
                   </div>
                   <div class="field">
                     <label>企业类型</label>
-                    <ElInput v-model="d.enterpriseType" placeholder="请填写" @change="ob.persist" />
+                    <ElInput v-model="d.enterpriseType" placeholder="请填写" @change="onDraftChange" />
                   </div>
                   <div class="field date-pair">
                     <div class="date-half">
                       <label>成立日期</label>
-                      <ElDatePicker v-model="d.foundDate" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="成立日期" @change="ob.persist" />
+                      <ElDatePicker v-model="d.foundDate" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="成立日期" @change="onDraftChange" />
                     </div>
                     <div class="date-half">
                       <label>发照日期</label>
-                      <ElDatePicker v-model="d.issueDate" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="发照日期" @change="ob.persist" />
+                      <ElDatePicker v-model="d.issueDate" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="发照日期" @change="onDraftChange" />
                     </div>
                   </div>
                   <div class="field span-2">
                     <label>营业期限 <em>*</em></label>
                     <div class="range-row">
-                      <ElDatePicker v-model="d.validFrom" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="开始日期" @change="ob.persist" />
+                      <ElDatePicker v-model="d.validFrom" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="开始日期" @change="onDraftChange" />
                       <span>至</span>
-                      <ElDatePicker v-model="d.validTo" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="结束日期" :disabled="d.validForever" @change="ob.persist" />
-                      <ElCheckbox v-model="d.validForever" @change="ob.persist">长期有效</ElCheckbox>
+                      <ElDatePicker v-model="d.validTo" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="结束日期" :disabled="d.validForever" @change="onDraftChange" />
+                      <ElCheckbox v-model="d.validForever" @change="onDraftChange">长期有效</ElCheckbox>
                     </div>
                   </div>
                   <div class="field span-2">
                     <label>注册地址</label>
-                    <ElInput v-model="d.regAddress" placeholder="请填写" @change="ob.persist" />
+                    <ElInput v-model="d.regAddress" placeholder="请填写" @change="onDraftChange" />
                   </div>
                   <div class="field span-2">
                     <label>经营范围</label>
-                    <ElInput v-model="d.businessScope" type="textarea" :rows="3" placeholder="选填" @change="ob.persist" />
+                    <ElInput v-model="d.businessScope" type="textarea" :rows="3" placeholder="选填" @change="onDraftChange" />
                   </div>
                 </div>
               </div>
@@ -447,7 +448,7 @@ const meta = computed(() => {
               </ElTag>
             </header>
             <div class="id-pair">
-              <UploadCard :document="d.documents?.idFront"
+              <UploadCard :document="d.documents?.idFront" :upload-handler="uatMode ? (file: File) => saveDocument('idFront', file) : undefined"
                 v-model="d.idFront"
                 title="人像面"
                 hint="带照片一面"
@@ -456,8 +457,8 @@ const meta = computed(() => {
                 ocr-label="识别并回填"
                 @ocr="ob.fillDemoId(d)"
                 @preview="(u?: string, n?: string) => openPreview('身份证 · 人像面', n || 'id-portrait.png', 'image', u || '')"
-              @upload="(file?: File) => saveDocument('idFront', file)" @remove="removeDocument('idFront')" />
-              <UploadCard :document="d.documents?.idBack"
+              @upload="(file?: File) => !uatMode && saveDocument('idFront', file)" @remove="removeDocument('idFront')" />
+              <UploadCard :document="d.documents?.idBack" :upload-handler="uatMode ? (file: File) => saveDocument('idBack', file) : undefined"
                 v-model="d.idBack"
                 title="国徽面"
                 hint="带国徽一面"
@@ -466,7 +467,7 @@ const meta = computed(() => {
                 ocr-label="识别并回填"
                 @ocr="ob.fillDemoId(d)"
                 @preview="(u?: string, n?: string) => openPreview('身份证 · 国徽面', n || 'id-emblem.png', 'image', u || '')"
-              @upload="(file?: File) => saveDocument('idBack', file)" @remove="removeDocument('idBack')" />
+              @upload="(file?: File) => !uatMode && saveDocument('idBack', file)" @remove="removeDocument('idBack')" />
             </div>
             <span v-if="fieldError('请上传法人身份证正反面')" class="field-error inline-error">请上传法人身份证人像面和国徽面</span>
             <div class="fill-box">
@@ -477,41 +478,41 @@ const meta = computed(() => {
               <div class="form-grid">
                 <div class="field" :class="{ 'has-error': fieldError('请填写本人姓名') || fieldError('请填写身份证姓名') }">
                   <label>{{ d.entityType === 'personal' ? '本人姓名' : '身份证姓名' }} <em>*</em></label>
-                  <ElInput v-model="d.legalPerson" placeholder="与证件一致" @change="ob.persist" />
+                  <ElInput v-model="d.legalPerson" placeholder="与证件一致" @change="onDraftChange" />
                   <span v-if="fieldError('请填写本人姓名') || fieldError('请填写身份证姓名')" class="field-error">{{ d.entityType === 'personal' ? '请填写本人姓名' : '请填写身份证姓名' }}</span>
                 </div>
                 <div class="field" :class="{ 'has-error': fieldError('请填写法人证件号码') }">
                   <label>证件号码 <em>*</em></label>
-                  <ElInput v-model="d.idNo" maxlength="18" placeholder="18 位身份证号" @change="ob.persist" />
+                  <ElInput v-model="d.idNo" maxlength="18" placeholder="18 位身份证号" @change="onDraftChange" />
                   <span v-if="fieldError('请填写法人证件号码')" class="field-error">请填写法人证件号码</span>
                 </div>
                 <div class="field">
                   <label>性别</label>
-                  <ElInput v-model="d.idGender" placeholder="选填" @change="ob.persist" />
+                  <ElInput v-model="d.idGender" placeholder="选填" @change="onDraftChange" />
                 </div>
                 <div class="field">
                   <label>民族</label>
-                  <ElInput v-model="d.idEthnic" placeholder="选填" @change="ob.persist" />
+                  <ElInput v-model="d.idEthnic" placeholder="选填" @change="onDraftChange" />
                 </div>
                 <div class="field">
                   <label>出生日期</label>
-                  <ElDatePicker v-model="d.idBirth" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="出生日期" @change="ob.persist" />
+                  <ElDatePicker v-model="d.idBirth" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="出生日期" @change="onDraftChange" />
                 </div>
                 <div class="field">
                   <label>签发机关</label>
-                  <ElInput v-model="d.idAuthority" placeholder="选填" @change="ob.persist" />
+                  <ElInput v-model="d.idAuthority" placeholder="选填" @change="onDraftChange" />
                 </div>
                 <div class="field span-2">
                   <label>有效期</label>
                   <div class="range-row">
-                    <ElDatePicker v-model="d.idValidFrom" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="开始日期" @change="ob.persist" />
+                    <ElDatePicker v-model="d.idValidFrom" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="开始日期" @change="onDraftChange" />
                     <span>至</span>
-                    <ElDatePicker v-model="d.idValidTo" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="结束日期" @change="ob.persist" />
+                    <ElDatePicker v-model="d.idValidTo" type="date" format="YYYY/MM/DD" value-format="YYYY/MM/DD" :editable="false" placeholder="结束日期" @change="onDraftChange" />
                   </div>
                 </div>
                 <div class="field span-2">
                   <label>住址</label>
-                  <ElInput v-model="d.idAddress" placeholder="选填" @change="ob.persist" />
+                  <ElInput v-model="d.idAddress" placeholder="选填" @change="onDraftChange" />
                 </div>
               </div>
             </div>
@@ -528,14 +529,14 @@ const meta = computed(() => {
                 {{ d.bankUploaded ? '已上传' : '待上传' }}
               </ElTag>
             </header>
-            <UploadCard :document="d.documents?.bank"
+            <UploadCard :document="d.documents?.bank" :upload-handler="uatMode ? (file: File) => saveDocument('bank', file) : undefined"
               v-model="d.bankUploaded"
               title="点击上传开户许可证 / 基本户"
               hint="JPG / PNG / PDF"
               ocr-label="识别并回填"
               @ocr="ob.fillDemoBank(d)"
               @preview="(u?: string, n?: string) => openPreview('开户许可 / 基本户', n || 'bank-license.png', 'image', u || '')"
-            @upload="(file?: File) => saveDocument('bank', file)" @remove="removeDocument('bank')" />
+            @upload="(file?: File) => !uatMode && saveDocument('bank', file)" @remove="removeDocument('bank')" />
             <div class="fill-box">
               <div class="fill-box-head">
                 <strong>识别信息</strong>
@@ -544,22 +545,22 @@ const meta = computed(() => {
               <div class="form-grid">
                   <div class="field" :class="{ 'has-error': fieldError('请填写账户名称') || fieldError('账户名称须与主体名称一致') }">
                     <label>账户名称 <em>*</em></label>
-                    <ElInput v-model="d.accountName" placeholder="与企业名称一致的户名" @change="ob.persist" />
+                    <ElInput v-model="d.accountName" placeholder="与企业名称一致的户名" @change="onDraftChange" />
                     <span v-if="fieldError('请填写账户名称')" class="field-error">请填写账户名称</span><span v-if="fieldError('账户名称须与主体名称一致')" class="field-error">账户名称须与主体名称一致</span>
                   </div>
                   <div class="field" :class="{ 'has-error': fieldError('请填写开户银行') }">
                     <label>开户银行 <em>*</em></label>
-                    <ElInput v-model="d.bankName" placeholder="请填写开户银行" @change="ob.persist" />
+                    <ElInput v-model="d.bankName" placeholder="请填写开户银行" @change="onDraftChange" />
                     <span v-if="fieldError('请填写开户银行')" class="field-error">请填写开户银行</span>
                   </div>
                   <div class="field" :class="{ 'has-error': fieldError('请填写开户支行') }">
                     <label>开户支行 <em>*</em></label>
-                    <ElInput v-model="d.bankBranch" placeholder="请填写开户支行" @change="ob.persist" />
+                    <ElInput v-model="d.bankBranch" placeholder="请填写开户支行" @change="onDraftChange" />
                     <span v-if="fieldError('请填写开户支行')" class="field-error">请填写开户支行</span>
                   </div>
                   <div class="field" :class="{ 'has-error': fieldError('请填写账号') }">
                     <label>账号 <em>*</em></label>
-                    <ElInput v-model="d.bankAccount" placeholder="请填写" @change="ob.persist" />
+                    <ElInput v-model="d.bankAccount" placeholder="请填写" @change="onDraftChange" />
                     <span v-if="fieldError('请填写账号')" class="field-error">请填写账号</span>
                   </div>
               </div>
@@ -580,7 +581,7 @@ const meta = computed(() => {
     <!-- ===== Step 3 产品服务 ===== -->
     <div v-else-if="step === 3" class="step-layout">
       <section class="main-col">
-        <ProcurementBusiness v-if="d.supplierType === 'procurement'" :draft="d" :errors="errors" @change="ob.persist" />
+        <ProcurementBusiness v-if="d.supplierType === 'procurement'" :draft="d" :errors="errors" @change="onDraftChange" />
         <div v-if="d.supplierType !== 'procurement'" class="card">
 
           <div class="form-grid">
@@ -590,12 +591,12 @@ const meta = computed(() => {
             </div>
             <div class="field span-2" :class="{ 'has-error': fieldError('请填写商户介绍') || fieldError('商户介绍不能超过 5000 字') }">
               <label>商户介绍 <em>*</em></label>
-              <ElInput v-model="d.merchantIntro" type="textarea" :rows="3" maxlength="5000" show-word-limit placeholder="介绍服务能力、主要客户与交付方式" @change="ob.persist" />
+              <ElInput v-model="d.merchantIntro" type="textarea" :rows="3" maxlength="5000" show-word-limit placeholder="介绍服务能力、主要客户与交付方式" @change="onDraftChange" />
               <span v-if="fieldError('请填写商户介绍') || fieldError('商户介绍不能超过 5000 字')" class="field-error">{{ fieldError('请填写商户介绍') ? '请填写商户介绍' : '商户介绍不能超过 5000 字' }}</span>
             </div>
             <div v-if="d.entityType !== 'personal'" class="field employee-scale" :class="{ 'has-error': fieldError('请选择员工规模') }">
               <label>员工规模 <em>*</em></label>
-              <ElSelect v-model="d.employeeScale" placeholder="请选择员工规模" style="width: 100%" @change="ob.persist">
+              <ElSelect v-model="d.employeeScale" placeholder="请选择员工规模" style="width: 100%" @change="onDraftChange">
                 <ElOption v-for="size in ['1-19人', '20-99人', '100-499人', '500人及以上']" :key="size" :label="size" :value="size" />
               </ElSelect>
               <span v-if="fieldError('请选择员工规模')" class="field-error">请选择员工规模</span>
@@ -607,14 +608,14 @@ const meta = computed(() => {
 
             <div ref="regionField" class="field span-2" :class="{ 'has-error': fieldError('请至少选择 1 个服务范围城市') }">
               <label>服务范围 <em>*</em></label>
-              <ElCascader :model-value="selectedRegions" :options="regionOptions" :props="{ multiple: true, emitPath: true }" filterable clearable collapse-tags :max-collapse-tags="regionTagLimit" collapse-tags-tooltip placeholder="搜索并选择省 / 市，可多选" style="width:100%" @change="onRegionChange" />
+              <ElCascader class="fitting-tags" :model-value="selectedRegions" :options="regionOptions" :props="{ multiple: true, emitPath: true }" filterable clearable collapse-tags :max-collapse-tags="regionTagLimit" collapse-tags-tooltip :max-collapse-tags-tooltip-height="320" placeholder="搜索并选择省 / 市，可多选" style="width:100%" @change="onRegionChange" />
               <span v-if="fieldError('请至少选择 1 个服务范围城市')" class="field-error">请至少选择 1 个服务范围城市</span>
 
             </div>
 
             <div class="field span-2" :class="{ 'has-error': fieldError('擅长领域最多 3 个') || fieldError('请填写至少 1 个擅长领域') }">
               <label>擅长业务领域或技能类型（最多可选 3 个）<em>*</em></label>
-              <ElSelect v-model="d.skills" multiple filterable clearable :multiple-limit="3" placeholder="搜索并选择擅长领域，最多 3 项" style="width:100%" @change="ob.persist">
+              <ElSelect v-model="d.skills" multiple filterable clearable :multiple-limit="3" placeholder="搜索并选择擅长领域，最多 3 项" style="width:100%" @change="onDraftChange">
                 <ElOption v-for="skill in skillsPool" :key="skill" :label="skill" :value="skill" />
               </ElSelect>
               <span v-if="fieldError('擅长领域最多 3 个') || fieldError('请填写至少 1 个擅长领域')" class="field-error">{{ fieldError('擅长领域最多 3 个') ? '擅长领域最多 3 个' : '请填写至少 1 个擅长领域' }}</span>
@@ -630,23 +631,23 @@ const meta = computed(() => {
                 maxlength="5000"
                 show-word-limit
                 placeholder="请描述 1–2 个成功服务案例：客户类型、服务内容、交付结果"
-                @change="ob.persist"
+                @change="onDraftChange"
               />
             </div>
 
             <div class="field span-2">
               <label>补充资质附件</label>
-              <UploadCard :document="d.documents?.extra"
+              <UploadCard :document="d.documents?.extra" :upload-handler="uatMode ? (file: File) => saveDocument('extra', file) : undefined"
                 :model-value="!!d.extraCerts"
                 title="点击上传行业资质 / 荣誉证书"
                 hint="选填，有助于加快审核"
                 :file-name="d.extraCerts || 'certs.zip'"
                 :show-ocr="false"
                 ocr-label="演示填入"
-                @update:model-value="(v: boolean) => { d.extraCerts = v ? 'certs.zip' : ''; ob.persist() }"
+                @update:model-value="(v: boolean) => { d.extraCerts = v ? 'certs.zip' : ''; onDraftChange() }"
                 @ocr="demoFill(3)"
               @preview="(u?: string, n?: string) => openPreview('补充资质', n || d.extraCerts || 'certs.zip', 'image', u || '')"
-              @upload="(file?: File) => saveDocument('extra', file)" @remove="removeDocument('extra')" />
+              @upload="(file?: File) => !uatMode && saveDocument('extra', file)" @remove="removeDocument('extra')" />
             </div>
           </div>
         </div>
@@ -674,7 +675,7 @@ const meta = computed(() => {
                 <button class="template-action download" type="button" @click="downloadDemoTemplate('服务商入驻合作协议')"><Download :size="14" />下载演示模板</button>
               </div>
             </div>
-            <UploadCard :document="d.documents?.coop"
+            <UploadCard :document="d.documents?.coop" :upload-handler="uatMode ? (file: File) => saveDocument('coop', file) : undefined"
               v-model="d.coopUploaded"
               :file-name="d.coopFileName"
               title="点击上传已签署协议"
@@ -683,7 +684,7 @@ const meta = computed(() => {
               ocr-label="演示填入"
               @ocr="demoFill(4)"
               @preview="(u?: string, n?: string) => openPreview('服务商入驻合作协议', n || d.coopFileName || '服务商入驻合作协议-已签.pdf', 'pdf', u || '')"
-            @upload="(file?: File) => saveDocument('coop', file)" @remove="removeDocument('coop')" />
+            @upload="(file?: File) => !uatMode && saveDocument('coop', file)" @remove="removeDocument('coop')" />
             <span v-if="fieldError('请上传《服务商入驻合作协议》')" class="field-error inline-error">请上传《服务商入驻合作协议》</span>
           </div>
 
@@ -695,7 +696,7 @@ const meta = computed(() => {
                 <button class="template-action download" type="button" @click="downloadDemoTemplate('支付分账协议')"><Download :size="14" />下载演示模板</button>
               </div>
             </div>
-            <UploadCard :document="d.documents?.split"
+            <UploadCard :document="d.documents?.split" :upload-handler="uatMode ? (file: File) => saveDocument('split', file) : undefined"
               v-model="d.splitUploaded"
               :file-name="d.splitFileName"
               title="点击上传已签署协议"
@@ -704,7 +705,7 @@ const meta = computed(() => {
               ocr-label="演示填入"
               @ocr="demoFill(4)"
               @preview="(u?: string, n?: string) => openPreview('支付分账协议', n || d.splitFileName || '支付分账协议-已签.pdf', 'pdf', u || '')"
-            @upload="(file?: File) => saveDocument('split', file)" @remove="removeDocument('split')" />
+            @upload="(file?: File) => !uatMode && saveDocument('split', file)" @remove="removeDocument('split')" />
             <span v-if="fieldError('请上传《支付分账协议》')" class="field-error inline-error">请上传《支付分账协议》</span>
           </div>
 

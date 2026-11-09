@@ -1,5 +1,8 @@
+import { uatMode } from '@/api/uat'
+import { sharedRequest } from '@/api/shared'
+import { useSessionStore } from './session'
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 
 export type EntityType = 'personal' | 'individual' | 'enterprise'
 export type SupplierType = 'service' | 'procurement'
@@ -43,9 +46,11 @@ export interface DemoApplication {
   events: ReviewEvent[]
   entityVerified: boolean
   updatedAt: string
+  supplierId?: string
 }
 
 function loadFlow(): { status: OnboardingStatus; maxStep: number; events: ReviewEvent[]; entityVerified: boolean } {
+  if (uatMode) return {status: 'draft', maxStep: 1, events: [], entityVerified: false}
   try {
     const value = JSON.parse(localStorage.getItem(FLOW_KEY) || '{}')
     if (['draft', 'reviewing', 'rejected', 'approved'].includes(value.status)) {
@@ -56,6 +61,8 @@ function loadFlow(): { status: OnboardingStatus; maxStep: number; events: Review
 }
 
 export interface OnboardingDraft {
+  formStep?: number
+  parkId?: string
   supplierType: SupplierType
   businessCategories: string[]
   brands: BrandInfo[]
@@ -123,9 +130,9 @@ export interface OnboardingDraft {
   splitFileName: string
 }
 
-function emptyDraft(): OnboardingDraft {
+export function emptyDraft(): OnboardingDraft {
   return {
-    supplierType: 'service',
+    supplierType: uatMode ? 'procurement' : 'service',
     businessCategories: [], brands: [], brandApplications: [], businessQualifications: [], engineerCount: null, vehicleCount: null, warehouseAddresses: [],
     entityType: 'enterprise',
     entityName: '',
@@ -181,6 +188,7 @@ function emptyDraft(): OnboardingDraft {
 }
 
 function loadDraft(): OnboardingDraft {
+  if (uatMode) return emptyDraft()
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (raw) return { ...emptyDraft(), ...JSON.parse(raw) }
@@ -191,6 +199,7 @@ function loadDraft(): OnboardingDraft {
 }
 
 function loadCollection(): { activeId: string; items: DemoApplication[] } {
+  if (uatMode) return {activeId: '', items: []}
   try {
     const value = JSON.parse(localStorage.getItem(COLLECTION_KEY) || '{}')
     if (Array.isArray(value.items)) return { activeId: String(value.activeId || ''), items: value.items }
@@ -203,10 +212,11 @@ function copy<T>(value: T): T {
 }
 
 export const useOnboardingStore = defineStore('onboarding', () => {
+  const session = useSessionStore()
   const initialCollection = loadCollection()
   const initialApplication = initialCollection.items.find((item) => item.id === initialCollection.activeId)
   const applications = ref<DemoApplication[]>(initialCollection.items)
-  const activeId = ref(initialApplication?.id || crypto.randomUUID())
+  const activeId = ref(initialApplication?.id || (uatMode ? '' : crypto.randomUUID()))
   const draft = ref<OnboardingDraft>(initialApplication ? { ...emptyDraft(), ...initialApplication.draft } : loadDraft())
   const initialFlow = loadFlow()
   const maxStep = ref(initialApplication?.maxStep ?? initialFlow.maxStep)
@@ -214,6 +224,104 @@ export const useOnboardingStore = defineStore('onboarding', () => {
   const events = ref<ReviewEvent[]>(initialApplication?.events ?? initialFlow.events)
   const entityVerified = ref(initialApplication?.entityVerified ?? initialFlow.entityVerified)
   const savedAt = ref<string | null>(null)
+  const ready = ref(!uatMode), loading = ref(false), saving = ref(false), cloudError = ref('')
+  const ownerId=computed(()=>session.user?.id||'')
+  const applicationVersion=ref(0)
+  const hasSubmittedHistory=ref(false)
+  const parks = ref<{id:string;name:string}[]>([])
+  let loadedUserId = '', generation = 0
+  let loadPromise: Promise<void> | null = null, saveQueue: Promise<void> = Promise.resolve()
+  let saveTimer: ReturnType<typeof setTimeout> | undefined
+  type CloudApplication = {id:string;supplierId?:string;status:OnboardingStatus;draft:Partial<OnboardingDraft>;reason?:string;submittedAt?:string;reviewedAt?:string;withdrawnAt?:string;createdAt?:string;updatedAt?:string;version?:number}
+  function replaceCloudDraft(source:Partial<OnboardingDraft>={}){
+    const target=draft.value as unknown as Record<string,unknown>
+    for(const key of Object.keys(target))delete target[key]
+    Object.assign(target,emptyDraft(),{documents:{},formStep:1,parkId:''},source)
+  }
+
+  function syncApplication(application: CloudApplication | null) {
+    // Refresh review metadata only for unchanged entries from the submitted
+    // snapshot. A rejected application's new/edited draft stays untouched.
+    const brandIdentity=(brand:BrandApplication)=>JSON.stringify([brand.name,brand.english,brand.initial,brand.image,brand.imageName,brand.description,brand.submittedAt])
+    const submittedBrands=application?.draft.brandApplications||[]
+    for(const brand of draft.value.brandApplications){
+      const reviewed=submittedBrands.find(item=>brandIdentity(item)===brandIdentity(brand))
+      if(!reviewed)continue
+      brand.status=reviewed.status
+      delete brand.reviewedAt;delete brand.reviewOpinion
+      if(reviewed.reviewedAt)brand.reviewedAt=reviewed.reviewedAt
+      if(reviewed.reviewOpinion!==undefined)brand.reviewOpinion=reviewed.reviewOpinion
+    }
+    status.value = application?.status || 'draft'
+    hasSubmittedHistory.value=Boolean(application?.submittedAt||application?.reviewedAt||application?.withdrawnAt||application?.status==='rejected'||application?.status==='approved'||application?.status==='reviewing')
+    applicationVersion.value=application?.version||0
+    events.value = []
+    if (application?.submittedAt) events.value.push({status:'reviewing',action:'提交入驻申请',actor:'申请人',opinion:'',at:new Date(application.submittedAt).toLocaleString('zh-CN',{hour12:false})})
+    if (application?.reviewedAt && ['approved','rejected'].includes(application.status)) events.value.unshift({status:application.status,action:application.status==='approved'?'审核通过':'审核驳回',actor:'园区运营',opinion:application.reason||'',at:new Date(application.reviewedAt).toLocaleString('zh-CN',{hour12:false})})
+    if(application?.withdrawnAt&&application.status==='draft')events.value.unshift({status:'draft',action:'撤回入驻申请',actor:'申请人',opinion:'资料已保留，可修改后重新提交',at:new Date(application.withdrawnAt).toLocaleString('zh-CN',{hour12:false})})
+    if(application){const item=applicationItem(application);const index=applications.value.findIndex(item=>item.id===application.id);if(index<0)applications.value.unshift(item);else applications.value[index]=item}
+  }
+
+  function applicationItem(application:CloudApplication):DemoApplication {
+    const d={...emptyDraft(),...application.draft}
+    return {id:application.id,supplierId:application.supplierId,draft:copy(d),maxStep:application.status==='draft'?Number(d.formStep)||1:5,status:application.status,events:[],entityVerified:Boolean(d.entityName&&d.creditCode),updatedAt:application.reviewedAt||application.submittedAt||application.updatedAt||application.createdAt||''}
+  }
+  function applyCloudApplication(application:CloudApplication|null){
+    activeId.value=application?.id||''
+    replaceCloudDraft(application?.draft)
+    for(const [key,flag] of Object.entries({license:'licenseUploaded',idFront:'idFront',idBack:'idBack',bank:'bankUploaded',coop:'coopUploaded',split:'splitUploaded'}) as [string,'licenseUploaded'|'idFront'|'idBack'|'bankUploaded'|'coopUploaded'|'splitUploaded'][])draft.value[flag]=Boolean(draft.value.documents?.[key]?.source)
+    entityVerified.value=validateEntityGate().length===0
+    maxStep.value=entityVerified.value?Math.max(1,Math.min(5,Number(draft.value.formStep)||1)):1
+    if(application&&application.status!=='draft')maxStep.value=5
+    syncApplication(application);ready.value=true;savedAt.value=null
+  }
+  function clearCloudState() {
+    generation++; clearTimeout(saveTimer); loadPromise=null
+    loadedUserId=''; ready.value=false; loading.value=false; saving.value=false; cloudError.value=''
+    replaceCloudDraft()
+    maxStep.value=1; status.value='draft'; events.value=[]; applications.value=[]; activeId.value=''; entityVerified.value=false; savedAt.value=null;applicationVersion.value=0;hasSubmittedHistory.value=false
+  }
+
+  async function loadCloud(force=false): Promise<void> {
+    if (!uatMode) return
+    if (!session.loaded) await session.refresh()
+    const userId=session.user?.id
+    if (!userId) { clearCloudState(); return }
+    if (loadedUserId!==userId) { clearCloudState(); loadedUserId=userId }
+    if (ready.value&&!force) return
+    if (loadPromise) return loadPromise
+    const epoch=generation; loading.value=true; cloudError.value=''
+    loadPromise=Promise.all([
+      sharedRequest<{applications:CloudApplication[];activeApplicationId?:string}>('/me/applications'),
+      sharedRequest<{id:string;name:string}[]>('/parks'),
+    ]).then(([result,availableParks])=>{
+      if(epoch!==generation||session.user?.id!==userId)return
+      applications.value=result.applications.map(applicationItem);parks.value=availableParks
+      const selected=result.applications.find(item=>item.id===(activeId.value||result.activeApplicationId))||result.applications[0]||null
+      applyCloudApplication(selected)
+    }).catch(error=>{if(epoch===generation)cloudError.value=error instanceof Error?error.message:'入驻资料读取失败';throw error})
+      .finally(()=>{if(epoch===generation){loading.value=false;loadPromise=null}})
+    return loadPromise
+  }
+
+  async function refreshApplication() {
+    if(!uatMode||!activeId.value)return
+    const userId=session.user?.id,epoch=generation,applicationId=activeId.value
+    const result=await sharedRequest<{application:CloudApplication|null}>(`/me/application?applicationId=${encodeURIComponent(applicationId)}`)
+    if(epoch===generation&&userId===session.user?.id&&applicationId===activeId.value)syncApplication(result.application)
+  }
+
+  async function withdrawApplication(){
+    if(!uatMode||status.value!=='reviewing')throw new Error('当前申请不可撤回')
+    const epoch=generation,userId=session.user?.id,applicationId=activeId.value
+    saving.value=true
+    try{
+      const result=await sharedRequest<{application:CloudApplication}>('/me/application/withdraw',{method:'POST',body:JSON.stringify({expectedUserId:userId,applicationId,version:applicationVersion.value})})
+      if(epoch===generation&&userId===session.user?.id&&applicationId===activeId.value)syncApplication(result.application)
+    }finally{if(epoch===generation)saving.value=false}
+  }
+
+  if(uatMode)watch(()=>session.user?.id,(next,previous)=>{if(next!==previous)clearCloudState()})
 
   const entityLabel = computed(() => {
     const map: Record<EntityType, string> = {
@@ -293,7 +401,7 @@ export const useOnboardingStore = defineStore('onboarding', () => {
       draft.value.legalPerson = ''
     }
     draft.value.licenseNo = draft.value.creditCode
-    draft.value.mobile = draft.value.mobile || '13800008000'
+    if(!uatMode)draft.value.mobile = draft.value.mobile || '13800008000'
     entityVerified.value = true
     persist()
     markStep(1)
@@ -301,6 +409,12 @@ export const useOnboardingStore = defineStore('onboarding', () => {
   }
 
   function persist() {
+    if (uatMode) {
+      if(!ready.value||!session.user||['reviewing','approved'].includes(status.value))return
+      clearTimeout(saveTimer)
+      saveTimer=setTimeout(()=>{void saveDraft().catch(()=>{})},500)
+      return
+    }
     const item: DemoApplication = {
       id: activeId.value, draft: copy(draft.value), maxStep: maxStep.value,
       status: status.value, events: copy(events.value), entityVerified: entityVerified.value,
@@ -315,14 +429,38 @@ export const useOnboardingStore = defineStore('onboarding', () => {
     savedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
   }
 
-  function saveDraft() {
-    persist()
+  async function saveDraft() {
+    if(!uatMode){persist();return}
+    clearTimeout(saveTimer)
+    if(!ready.value)await loadCloud()
+    const userId=session.user?.id,epoch=generation,applicationId=activeId.value
+    if(!userId||loadedUserId!==userId)throw new Error('请先登录后再保存')
+    if(['reviewing','approved'].includes(status.value))return
+    if(!applicationId)throw new Error('请先选择入驻类型，创建申请')
+    const snapshot=copy({...draft.value,formStep:Math.min(5,maxStep.value)})
+    const task=saveQueue.catch(()=>{}).then(async()=>{
+      if(epoch!==generation||session.user?.id!==userId||applicationId!==activeId.value)throw new Error('申请已变化，请重新读取资料')
+      saving.value=true;cloudError.value=''
+      try{
+        const result=await sharedRequest<{application:CloudApplication}>(`/me/applications/${encodeURIComponent(applicationId)}/draft`,{method:'PUT',body:JSON.stringify({expectedUserId:userId,draft:snapshot,version:applicationVersion.value})})
+        if(epoch!==generation||session.user?.id!==userId||applicationId!==activeId.value)return
+        syncApplication(result.application);savedAt.value=new Date().toLocaleTimeString('zh-CN',{hour12:false})
+      }catch(error){if(epoch===generation)cloudError.value=error instanceof Error?error.message:'资料保存失败';throw error}
+      finally{if(epoch===generation)saving.value=false}
+    })
+    saveQueue=task
+    return task
   }
 
-  function resetDraft() {
+  async function resetDraft() {
+    if(uatMode){
+      if(status.value!=='draft')throw new Error('已提交的申请保留审核记录，请修改资料后重新提交')
+      replaceCloudDraft({supplierType:draft.value.supplierType});maxStep.value=1;entityVerified.value=false
+      await saveDraft();savedAt.value=null;return
+    }
     applications.value = applications.value.filter((application) => application.id !== activeId.value)
     const next = applications.value.find((application) => application.status === 'approved') || applications.value[0]
-    if (next) selectApplication(next.id)
+    if (next) await selectApplication(next.id)
     else {
       activeId.value = crypto.randomUUID()
       draft.value = emptyDraft()
@@ -337,7 +475,49 @@ export const useOnboardingStore = defineStore('onboarding', () => {
     savedAt.value = null
   }
 
-  function createApplication() {
+  // An untouched application has no business data to preserve. Keep every
+  // non-default field (including entity selection) and every review history.
+  function isEmptyDraft() {
+    const current=draft.value as unknown as Record<string,unknown>
+    const defaults=emptyDraft() as unknown as Record<string,unknown>
+    return Object.keys(current).every(key=>{
+      if(key==='supplierType')return true
+      if(key==='formStep')return !current[key]||current[key]===1
+      if(key==='parkId')return !current[key]
+      if(key==='documents')return !current[key]||Object.keys(current[key] as object).length===0
+      return JSON.stringify(current[key])===JSON.stringify(defaults[key])
+    })
+  }
+
+  async function discardEmptyDraft() {
+    if(!uatMode||!activeId.value||status.value!=='draft'||hasSubmittedHistory.value||!isEmptyDraft())return false
+    const applicationId=activeId.value,userId=session.user?.id,epoch=generation
+    clearTimeout(saveTimer)
+    await saveQueue
+    if(epoch!==generation||session.user?.id!==userId||activeId.value!==applicationId)throw new Error('申请已变化，请重新读取资料')
+    if(status.value!=='draft'||hasSubmittedHistory.value||!isEmptyDraft())return false
+    if(!userId||loadedUserId!==userId)throw new Error('请先登录后再操作')
+    const result=await sharedRequest<{archived:boolean;applicationId:string;user:{currentApplicationId?:string}}>(`/me/applications/${encodeURIComponent(applicationId)}`,{method:'DELETE',body:JSON.stringify({expectedUserId:userId,version:applicationVersion.value})})
+    if(epoch!==generation||session.user?.id!==userId||applicationId!==activeId.value)throw new Error('申请已变化，请重新读取资料')
+    if(!result.archived||result.applicationId!==applicationId)throw new Error('退出入驻失败，请重试')
+    generation++;loadPromise=null
+    applications.value=applications.value.filter(item=>item.id!==applicationId)
+    if(session.user)session.user.currentApplicationId=result.user?.currentApplicationId
+    applyCloudApplication(null)
+    await loadCloud(true)
+    return true
+  }
+
+  async function createApplication(supplierType:SupplierType='procurement') {
+    if(uatMode){
+      if(!ready.value)await loadCloud()
+      if(activeId.value&&['draft','rejected'].includes(status.value))await saveDraft()
+      const userId=session.user?.id,epoch=generation
+      const result=await sharedRequest<{application:CloudApplication}>('/me/applications',{method:'POST',body:JSON.stringify({expectedUserId:userId,supplierType})})
+      if(userId!==session.user?.id||epoch!==generation)throw new Error('账号已变化，请重新读取申请')
+      generation++;clearTimeout(saveTimer);loadPromise=null;applyCloudApplication(result.application)
+      return
+    }
     if (entityVerified.value || draft.value.entityName || status.value !== 'draft') persist()
     activeId.value = crypto.randomUUID()
     draft.value = emptyDraft()
@@ -345,9 +525,24 @@ export const useOnboardingStore = defineStore('onboarding', () => {
     status.value = 'draft'
     events.value = []
     entityVerified.value = false
+    // Persist the new active subject immediately so refresh cannot reopen the
+    // previously approved supplier while the user is starting an application.
+    persist()
   }
 
-  function selectApplication(id: string) {
+  async function selectApplication(id: string) {
+    if(uatMode){
+      if(!ready.value)await loadCloud()
+      if(id===activeId.value)return true
+      if(activeId.value&&['draft','rejected'].includes(status.value))await saveDraft()
+      const userId=session.user?.id,epoch=generation
+      const result=await sharedRequest<{application:CloudApplication}>('/me/application/select',{method:'POST',body:JSON.stringify({expectedUserId:userId,applicationId:id})})
+      if(userId!==session.user?.id||epoch!==generation)throw new Error('账号已变化，请重新读取申请')
+      generation++;clearTimeout(saveTimer);loadPromise=null;applyCloudApplication(result.application)
+      return true
+    }
+    if (id === activeId.value) { persist(); return true }
+    persist()
     const item = applications.value.find((application) => application.id === id)
     if (!item) return false
     activeId.value = id
@@ -356,6 +551,11 @@ export const useOnboardingStore = defineStore('onboarding', () => {
     status.value = item.status
     events.value = copy(item.events)
     entityVerified.value = item.entityVerified
+    if (status.value === 'approved' && (!entityVerified.value || !draft.value.entityName.trim() || !draft.value.creditCode.trim())) {
+      status.value = 'draft'
+      entityVerified.value = false
+      maxStep.value = 1
+    }
     persist()
     return true
   }
@@ -366,21 +566,33 @@ export const useOnboardingStore = defineStore('onboarding', () => {
     persist()
   }
 
-  function submit() {
+  async function submit() {
     if (status.value !== 'draft' && status.value !== 'rejected') return false
     if (validateStep(5).length) return false
+    if(uatMode){
+      await saveDraft()
+      saving.value=true;cloudError.value=''
+      const epoch=generation,userId=session.user?.id,applicationId=activeId.value
+      try{
+        const result=await sharedRequest<{application:CloudApplication}>('/me/application',{method:'POST',body:JSON.stringify({expectedUserId:userId,applicationId,version:applicationVersion.value,draft:copy(draft.value)})})
+        if(epoch!==generation||userId!==session.user?.id)return false
+        syncApplication(result.application);return true
+      }catch(error){if(epoch===generation)cloudError.value=error instanceof Error?error.message:'申请提交失败';throw error}
+      finally{if(epoch===generation)saving.value=false}
+    }
     addEvent('reviewing', status.value === 'rejected' ? '重新提交入驻申请' : '提交入驻申请', '申请人')
     return true
   }
 
   function simulateReview(result: 'rejected' | 'approved') {
+    if(uatMode)return
     if (status.value !== 'reviewing') return
     addEvent(result, result === 'approved' ? '审核通过' : '审核驳回', '园区运营 · 演示', result === 'rejected' ? '请补充近 12 个月服务交付证明，并核对账户信息。' : '资料核验通过')
   }
 
   function fillDemoLicense(target?: OnboardingDraft) {
     const d = target || draft.value
-    d.licenseUploaded = true
+    if(!uatMode)d.licenseUploaded = true
     d.entityName = d.entityName || '万联易达航空物流地面综合服务（郑州）有限公司'
     d.creditCode = d.creditCode || '91310000MA1FL8X21C'
     d.licenseNo = d.creditCode
@@ -401,8 +613,7 @@ export const useOnboardingStore = defineStore('onboarding', () => {
 
   function fillDemoId(target?: OnboardingDraft) {
     const d = target || draft.value
-    d.idFront = true
-    d.idBack = true
+    if(!uatMode){d.idFront = true;d.idBack = true}
     d.legalPerson = d.legalPerson || '周启明'
     d.idNo = d.idNo || '310115199001011234'
     d.idGender = d.idGender || '男'
@@ -417,7 +628,7 @@ export const useOnboardingStore = defineStore('onboarding', () => {
 
   function fillDemoBank(target?: OnboardingDraft) {
     const d = target || draft.value
-    d.bankUploaded = true
+    if(!uatMode)d.bankUploaded = true
     d.accountName = d.accountName || d.entityName || '万联易达航空物流地面综合服务（郑州）有限公司'
     d.bankName = d.bankName || '中国工商银行'
     d.bankBranch = d.bankBranch || '上海临港新片区支行'
@@ -462,9 +673,9 @@ export const useOnboardingStore = defineStore('onboarding', () => {
 
   function fillDemoAgreement(target?: OnboardingDraft) {
     const d = target || draft.value
-    d.coopUploaded = true
+    if(!uatMode)d.coopUploaded = true
     d.coopFileName = d.coopFileName || '演示样例-服务商入驻合作协议.pdf'
-    d.splitUploaded = true
+    if(!uatMode)d.splitUploaded = true
     d.splitFileName = d.splitFileName || '演示样例-支付分账协议.pdf'
     persist()
   }
@@ -518,6 +729,10 @@ export const useOnboardingStore = defineStore('onboarding', () => {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(d.email.trim())) errs.push('请填写正确邮箱')
     }
     if (step === 2) {
+      if(uatMode){
+        if(d.entityType!=='personal'&&!d.documents?.license?.source)errs.push('请上传营业执照')
+        if(!d.documents?.idFront?.source||!d.documents?.idBack?.source)errs.push('请上传法人身份证正反面')
+      }
       if (d.entityType !== 'personal' && !d.licenseUploaded) errs.push('请上传营业执照')
       if (d.entityType !== 'personal' && !d.licenseLegalPerson.trim()) errs.push('请填写营业执照法人姓名')
       if (!d.legalPerson.trim()) errs.push(d.entityType === 'personal' ? '请填写本人姓名' : '请填写身份证姓名')
@@ -534,6 +749,7 @@ export const useOnboardingStore = defineStore('onboarding', () => {
       if (d.supplierType === 'procurement' && !d.businessCategories?.length) errs.push('请选择主营类目')
       if (d.supplierType === 'procurement' && !d.brands?.length) errs.push('请添加品牌信息')
       if (d.supplierType === 'procurement') {
+        if(uatMode&&(d.brands||[]).some(brand=>!brand.document))errs.push('请上传品牌授权证明')
         for (const [i, w] of (d.warehouseAddresses || []).entries()) {
           if ([w.province, w.city, w.district, w.detail].some(v => v.trim()) && [w.province, w.city, w.district, w.detail].some(v => !v.trim())) errs.push(`仓库地址 ${i + 1}：请完整填写省、市、区县和详细地址`)
         }
@@ -547,6 +763,8 @@ export const useOnboardingStore = defineStore('onboarding', () => {
       }
     }
     if (step === 4) {
+      if(uatMode&&!d.documents?.coop?.source)errs.push('请上传《服务商入驻合作协议》')
+      if(uatMode&&!d.documents?.split?.source)errs.push('请上传《支付分账协议》')
       if (!d.coopUploaded) errs.push('请上传《服务商入驻合作协议》')
       if (!d.splitUploaded) errs.push('请上传《支付分账协议》')
     }
@@ -565,6 +783,7 @@ export const useOnboardingStore = defineStore('onboarding', () => {
   }
 
   return {
+    ready, loading, saving, cloudError, parks, loadCloud, refreshApplication, ownerId, applicationVersion, withdrawApplication,
     draft,
     applications,
     activeId,
@@ -583,6 +802,7 @@ export const useOnboardingStore = defineStore('onboarding', () => {
     persist,
     saveDraft,
     resetDraft,
+    discardEmptyDraft,
     createApplication,
     selectApplication,
     submit,

@@ -3,6 +3,7 @@ import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { Upload, Download, Trash2, Check, UserRound, Landmark, ScanLine } from 'lucide-vue-next'
 import { resolveDemoImage } from '@/utils/demoMedia'
 import { ElMessage } from 'element-plus'
+import { uatMode } from '@/api/uat'
 
 const props = withDefaults(
   defineProps<{
@@ -15,6 +16,7 @@ const props = withDefaults(
     compact?: boolean
     ocrLabel?: string
     showOcr?: boolean
+    uploadHandler?: (file: File) => Promise<void>
   }>(),
   {
     modelValue: false,
@@ -43,7 +45,7 @@ const fileUrl = ref('')
 const fileNameLive = ref('')
 let timer: ReturnType<typeof setInterval> | null = null
 watch(() => props.document, async document => {
-  if (!document) return
+  if (!document) {if(uatMode&&phase.value!=='uploading'){fileUrl.value='';fileNameLive.value='';phase.value='idle'};return}
   const url = await resolveDemoImage(document.source)
   fileUrl.value = url; fileNameLive.value = document.name
 }, { immediate: true })
@@ -54,25 +56,39 @@ const displayFile = computed(() => fileNameLive.value || props.fileName || (done
 const isImage = computed(() => /\.(png|jpe?g|gif|webp|bmp)$/i.test(displayFile.value))
 const faceIcon = computed(() => (props.face === 'emblem' ? Landmark : UserRound))
 
-function pickReal(e: Event) {
+async function pickReal(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
+  if(phase.value==='uploading'){input.value='';return}
   if (!(/\.(jpe?g|png|pdf)$/i.test(file.name) || ['image/jpeg', 'image/png', 'application/pdf'].includes(file.type))) {
     ElMessage.error('仅支持 JPG、PNG 或 PDF 文件')
     input.value = ''
     return
   }
-  if (file.size > 100 * 1024 * 1024) {
-    ElMessage.error('文件大小不能超过 100MB')
+  if (file.size > (uatMode?4:100) * 1024 * 1024) {
+    ElMessage.error(`文件大小不能超过 ${uatMode?4:100}MB`)
     input.value = ''
     return
   }
   if (fileUrl.value && !props.document) URL.revokeObjectURL(fileUrl.value)
-  fileUrl.value = URL.createObjectURL(file)
+  fileUrl.value = uatMode ? '' : URL.createObjectURL(file)
   fileNameLive.value = file.name
   if (timer) clearInterval(timer)
   phase.value = 'uploading'
+  if(uatMode){
+    try{
+      if(!props.uploadHandler)throw new Error('当前上传入口尚未连接，请稍后重试')
+      await props.uploadHandler(file)
+      phase.value='done';pct.value=100;emit('update:modelValue',true)
+      ElMessage.success(`${props.title.replace('点击上传','')}已保存`)
+    }catch(error){
+      phase.value=props.document?'done':'idle';fileNameLive.value=props.document?.name||''
+      fileUrl.value=props.document?await resolveDemoImage(props.document.source):''
+      ElMessage.error(error instanceof Error?error.message:'上传失败，请重试')
+    }finally{input.value=''}
+    return
+  }
   pct.value = 8
   timer = setInterval(() => {
     pct.value = Math.min(100, pct.value + 9 + Math.random() * 6)
@@ -101,6 +117,7 @@ function onDownload() {
 }
 
 function onRemove() {
+  if(phase.value==='uploading')return
   if (timer) clearInterval(timer)
   timer = null
   phase.value = 'idle'
@@ -131,7 +148,7 @@ function onRemove() {
 
         <span class="uc-text">
           <template v-if="phase === 'uploading'">
-            <strong>正在上传 {{ Math.round(pct) }}%</strong>
+            <strong>{{ uatMode ? '正在上传…' : `正在上传 ${Math.round(pct)}%` }}</strong>
             <span class="uc-bar"><i :style="{ width: pct + '%' }" /></span>
           </template>
           <template v-else-if="done">
@@ -159,7 +176,7 @@ function onRemove() {
       </div>
     </div>
 
-    <button v-if="showOcr" class="uc-ocr" type="button" @click="emit('ocr')">
+    <button v-if="showOcr && !uatMode" class="uc-ocr" type="button" @click="emit('ocr')">
       <ScanLine :size="13" />
       {{ ocrLabel }}
     </button>

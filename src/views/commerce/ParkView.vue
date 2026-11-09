@@ -1,55 +1,78 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, onMounted } from 'vue'
 import { ElButton, ElInput, ElMessage, ElMessageBox, ElTag } from 'element-plus'
 import { ArrowUpRight, Building2, Check, ClipboardList, ExternalLink, MapPin, MapPinned, MessageSquareText, Plus, Search, Store } from 'lucide-vue-next'
+import { useOnboardingStore } from '@/stores/onboarding'
 import { useRouter } from 'vue-router'
-import { useCommerceStore } from '@/stores/commerce'
+import { useCommerceStore, type Park } from '@/stores/commerce'
+import { enterClientPark } from '@/utils/clientNavigation'
+import { uatMode } from '@/api/uat'
+import { useSessionStore } from '@/stores/session'
+import { useProductsStore } from '@/stores/products'
+import { useSupplierOverviewStore } from '@/stores/supplierOverview'
+import { sharedMode, sharedRequest } from '@/api/shared'
 
 const c = useCommerceStore()
-const router = useRouter()
+const procurement = computed(() => uatMode || useOnboardingStore().draft.supplierType === 'procurement')
+const router = useRouter(),session=useSessionStore(),products=useProductsStore(),overview=uatMode?useSupplierOverviewStore():null
+const joined=computed(()=>c.joinedParks)
+type ParkApplication={parkId:string;status:'reviewing'|'approved'|'rejected';reason?:string}
+const allParks=ref<Park[]>([]),applications=ref<ParkApplication[]>([]),parkError=ref(''),parkLoading=ref(false),submitting=ref('')
+const availableParks=computed(()=>uatMode ? allParks.value.filter(park=>!joined.value.some(item=>item.id===park.id)) : c.availableParks)
+const appFor=(id:string)=>applications.value.find(item=>item.parkId===id)
+const canApply=computed(()=>['owner','admin'].includes(session.user?.supplierRole||''))
+async function loadParks(){
+  if(!sharedMode)return
+  const scope=session.supplierScope
+  parkLoading.value=true;parkError.value='';allParks.value=[];applications.value=[]
+  try{if(uatMode){const [parks,result]=await Promise.all([sharedRequest<Park[]>('/parks'),sharedRequest<{applications:ParkApplication[]}>('/supplier/park-applications'),c.refreshParks()]);if(scope!==session.supplierScope)return;allParks.value=parks;applications.value=result.applications;await overview?.load()}else await c.refreshParks();if(c.parkLoadError)throw new Error(c.parkLoadError)}
+  catch(error){if(scope===session.supplierScope)parkError.value=error instanceof Error?error.message:'园区加载失败'}finally{if(scope===session.supplierScope)parkLoading.value=false}
+}
+onMounted(()=>void loadParks())
+watch(()=>session.supplierScope,()=>{if(uatMode)void loadParks()})
 const keyword = ref('')
-const page = ref(1)
-const joinedPage = ref(1)
-const joinedPageParks = computed(() => c.joinedParks.slice((joinedPage.value - 1) * 9, joinedPage.value * 9))
-watch(() => c.joinedParks.length, n => { joinedPage.value = Math.min(joinedPage.value, Math.max(1, Math.ceil(n / 9))) })
-const available = computed(() => c.availableParks.filter(park => (park.name + park.address).includes(keyword.value.trim())))
-const pageParks = computed(() => available.value.slice((page.value - 1) * 9, page.value * 9))
-watch(() => available.value.length, length => { page.value = Math.min(page.value, Math.max(1, Math.ceil(length / 9))) })
+const available = computed(() => availableParks.value.filter(park => (park.name + park.address).includes(keyword.value.trim())))
 function count(parkId: string, kind: 'service' | 'order' | 'review') {
+  if(uatMode){if(kind==='service')return products?.products.filter(p=>p.parkStatuses?.[parkId]==='on_sale'||p.status==='on_sale'&&p.parkIds.includes(parkId)).length||0;if(kind==='order')return overview?.orders.filter(o=>o.items.some(i=>i.parkId===parkId)).length||0;return '—'}
+  if(procurement.value && kind==='service')return products.products.filter(p=>p.parkStatuses?.[parkId]==='on_sale'||p.status==='on_sale'&&p.parkIds.includes(parkId)).length
   if (kind === 'service') return c.data.services.filter(service => service.listings[parkId]?.status === 'on_sale').length
   if (kind === 'order') return c.data.orders.filter(order => order.parkId === parkId).length
   return c.data.reviews.filter(review => review.parkId === parkId).length
 }
 async function join(parkId: string, name: string) {
+  const originalScope=session.supplierScope, actorId=session.user?.id
   try {
-    await ElMessageBox.confirm(`确认加入「${name}」？加入后即可在此园区发布服务。`, '确认申请加入', { confirmButtonText: '确认加入', cancelButtonText: '取消' })
-    if (c.joinPark(parkId)) ElMessage.success('已加入园区')
-  } catch { /* cancelled */ }
+    if(uatMode&&!canApply.value){ElMessage.warning('仅供应商负责人或管理员可以申请园区');return}
+    await ElMessageBox.confirm(uatMode?`确认向「${name}」提交申请？运营审核通过后，供应商才能在该园区供货。`:`确认加入「${name}」？加入后可进入该园区客户端。`, '确认申请加入', { confirmButtonText: uatMode?'提交申请':'确认加入', cancelButtonText: '取消' })
+    if(uatMode){if(originalScope!==session.supplierScope||actorId!==session.user?.id)throw new Error('供应商已切换，请重新提交申请');const scope=originalScope;submitting.value=parkId;await sharedRequest('/supplier/park-applications',{method:'POST',body:JSON.stringify({expectedUserId:actorId,parkId})});if(scope!==session.supplierScope)return;ElMessage.success('申请已提交，等待运营审核');await loadParks()}else if(await c.joinPark(parkId))ElMessage.success('已加入园区')
+  } catch(error) { if(error instanceof Error) ElMessage.error(error.message) }finally{submitting.value=''}
 }
-function go(kind: string, parkId: string) { router.push({ path: `/${kind}`, query: { park: parkId } }) }
-function client(parkId: string) { router.push({ path: '/customer-demo', query: { park: parkId } }) }
+function go(kind: string, parkId: string) { router.push({ path: procurement.value?(kind==='service'?'/product':kind==='order'?'/procurement/orders':'/review'):`/${kind}`, query: { park: parkId } }) }
+async function client(parkId: string) {try{if(sharedMode)await enterClientPark(parkId);else await router.push({path:'/customer-demo',query:{park:parkId}})}catch(e){ElMessage.error(e instanceof Error?e.message:'园区切换失败，请重试')}}
 </script>
 
 <template>
-  <div class="biz-page park-page" :class="{ 'no-available': !c.availableParks.length }">
+  <div class="biz-page park-page" :class="{ 'no-available': !availableParks.length }">
     <header class="biz-head park-head">
       <div class="park-heading">
         <span class="park-heading-icon"><MapPinned :size="25" :stroke-width="1.9" /></span>
         <div><h1>我的园区</h1></div>
       </div>
-      <div class="park-overview"><span><b>{{ c.joinedParks.length }}</b> 已加入</span><i></i><span><b>{{ c.availableParks.length }}</b> 可申请</span></div>
+      <div class="park-overview"><span><b>{{ joined.length }}</b> 已加入</span><i></i><span><b>{{ availableParks.length }}</b> 可申请</span></div>
     </header>
 
+    <p v-if="parkError" role="alert">{{ parkError }} <ElButton text type="primary" @click="loadParks">重新加载</ElButton></p>
+    <p v-if="uatMode && !canApply">园区申请由当前供应商负责人或管理员提交。</p>
     <section class="park-group joined-group">
-      <div class="park-group-head"><div><h2>已加入园区 <span>{{ c.joinedParks.length }}</span></h2></div></div>
+      <div class="park-group-head"><div><h2>已加入园区 <span>{{ joined.length }}</span></h2></div></div>
       <div class="park-grid">
-        <article v-for="park in joinedPageParks" :key="park.id" class="park-card joined-card">
-          <div class="park-card-top"><span class="park-card-icon"><Building2 :size="21" /></span><ElTag type="success" effect="light"><Check :size="13" /> 已入驻</ElTag></div>
+        <article v-for="park in joined" :key="park.id" class="park-card joined-card">
+          <div class="park-card-top"><span class="park-card-icon"><Building2 :size="21" /></span><ElTag type="success" effect="light"><Check :size="13" /> 已加入</ElTag></div>
           <h3>{{ park.name }}</h3>
 
-          <p class="park-date">入驻时间 {{ park.joinedAt?.slice(0, 10) || '—' }}</p>
+          <p class="park-date">加入时间 {{ park.joinedAt?.slice(0, 10) || '—' }}</p>
           <div class="park-stats">
-            <button type="button" @click="go('service', park.id)"><strong>{{ count(park.id, 'service') }}</strong><span><Store :size="14" />已上架服务</span><ArrowUpRight :size="13" class="stat-arrow" /></button>
+            <button type="button" @click="go('service', park.id)"><strong>{{ count(park.id, 'service') }}</strong><span><Store :size="14" />{{procurement?'已上架商品':'已上架服务'}}</span><ArrowUpRight :size="13" class="stat-arrow" /></button>
             <button type="button" @click="go('order', park.id)"><strong>{{ count(park.id, 'order') }}</strong><span><ClipboardList :size="14" />订单</span><ArrowUpRight :size="13" class="stat-arrow" /></button>
             <button type="button" @click="go('review', park.id)"><strong>{{ count(park.id, 'review') }}</strong><span><MessageSquareText :size="14" />评价</span><ArrowUpRight :size="13" class="stat-arrow" /></button>
           </div>
@@ -59,13 +82,14 @@ function client(parkId: string) { router.push({ path: '/customer-demo', query: {
     </section>
 
     <section class="park-group available-group">
-      <div class="park-group-head"><div><h2>可申请园区 <span>{{ c.availableParks.length }}</span></h2></div><ElInput v-model="keyword" clearable placeholder="搜索园区名称或地址" @input="page = 1"><template #prefix><Search :size="15" /></template></ElInput></div>
-      <div v-if="!available.length" class="biz-empty"><h3>{{ keyword ? '暂无匹配园区' : '暂无可申请园区' }}</h3><p>{{ keyword ? '试试其他园区名称或地址。' : '当前没有更多可申请园区。' }}</p></div>
+      <div class="park-group-head"><div><h2>可申请园区 <span>{{ availableParks.length }}</span></h2></div><ElInput v-model="keyword" clearable placeholder="搜索园区名称或地址"><template #prefix><Search :size="15" /></template></ElInput></div>
+      <div v-if="parkLoading" class="biz-empty">正在读取园区…</div><div v-else-if="parkError" class="biz-empty">园区列表读取失败，请重试。</div><div v-else-if="!available.length" class="biz-empty"><h3>{{ keyword ? '暂无匹配园区' : '暂无可申请园区' }}</h3><p>{{ keyword ? '试试其他园区名称或地址。' : '当前没有更多可申请园区。' }}</p></div>
       <div v-else class="park-grid">
-        <article v-for="park in pageParks" :key="park.id" class="park-card available-card">
-          <div class="park-card-top"><span class="park-card-icon"><MapPin :size="20" /></span><span class="available-label">开放申请</span></div>
+        <article v-for="park in available" :key="park.id" class="park-card available-card">
+          <div class="park-card-top"><span class="park-card-icon"><MapPin :size="20" /></span><span class="available-label">{{appFor(park.id)?.status==='reviewing'?'审核中':appFor(park.id)?.status==='rejected'?'已驳回':'开放申请'}}</span></div>
           <h3>{{ park.name }}</h3>
-          <footer><ElButton type="primary" @click="join(park.id, park.name)"><Plus :size="14" /> 申请加入</ElButton><ElButton text @click="client(park.id)">查看园区客户端 <ExternalLink :size="14" /></ElButton></footer>
+          <p v-if="appFor(park.id)?.status==='reviewing'" class="park-meta">申请审核中，审核通过后方可供货。</p><p v-else-if="appFor(park.id)?.status==='rejected'" class="park-meta">申请已驳回：{{appFor(park.id)?.reason || '请联系运营'}} </p>
+          <footer><ElButton type="primary" :disabled="uatMode && (!canApply || appFor(park.id)?.status==='reviewing' || !!submitting)" :loading="submitting===park.id" @click="join(park.id, park.name)"><Plus :size="14" /> {{appFor(park.id)?.status==='reviewing'?'审核中':appFor(park.id)?.status==='rejected'?'重新申请':'申请加入'}}</ElButton><ElButton text @click="client(park.id)">查看园区客户端 <ExternalLink :size="14" /></ElButton></footer>
         </article>
       </div>
     </section>

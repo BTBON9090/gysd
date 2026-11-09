@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { uatMode } from '@/api/uat'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ChevronDown, ClipboardList } from 'lucide-vue-next'
@@ -34,14 +35,14 @@ function toggleExample() {example.value = !example.value; filter.value = 'all'}
   <div class="biz-page approval-page">
     <SecondaryPageHeader title="审批记录" :back-label="route.query.returnTo ? '返回商品详情' : '返回商品管理'" @back="back">
       <template #title-extra><span v-if="product" class="approval-product-meta" :title="`${product.name} · 商品编码 ${product.code || '—'}`">{{product.name}} · 商品编码 {{product.code || '—'}}</span></template>
-      <ElButton v-if="product" @click="toggleExample">{{example ? '返回实际记录' : '查看示例'}}</ElButton>
+      <ElButton v-if="product && !uatMode" @click="toggleExample">{{example ? '返回实际记录' : '查看示例'}}</ElButton>
     </SecondaryPageHeader>
     <section v-if="!product" class="biz-empty"><h3>未找到该商品</h3><p>商品可能已删除或不属于当前供应商。</p><ElButton @click="back">返回商品管理</ElButton></section>
     <template v-else>
       <div v-if="example" class="example-notice">当前为审批过程示例，仅供查看，不会写入商品记录。<button @click="toggleExample">返回实际记录</button></div>
       <section class="approval-workspace">
         <ListStatusTabs :model-value="filter" :items="tabs" :count="count" @update:model-value="filter=$event" />
-        <div v-if="!filtered.length" class="empty-records"><div class="empty-icon"><ClipboardList :size="22"/></div><h3>{{records.length ? '该状态下暂无审批记录' : '暂无审批记录'}}</h3><p>{{records.length ? '可以切换其他状态查看。' : '提交上架、调价或资料变更审核后，记录会显示在这里。'}}</p><ElButton v-if="!records.length && !example" @click="toggleExample">查看审批过程示例</ElButton><ElButton v-else-if="filter!=='all'" @click="filter='all'">查看全部记录</ElButton></div>
+        <div v-if="!filtered.length" class="empty-records"><div class="empty-icon"><ClipboardList :size="22"/></div><h3>{{records.length ? '该状态下暂无审批记录' : '暂无审批记录'}}</h3><p>{{records.length ? '可以切换其他状态查看。' : '提交上架、调价或资料变更审核后，记录会显示在这里。'}}</p><ElButton v-if="!uatMode && !records.length && !example" @click="toggleExample">查看审批过程示例</ElButton><ElButton v-else-if="filter!=='all'" @click="filter='all'">查看全部记录</ElButton></div>
         <div v-else class="approval-table-wrap"><table class="approval-table"><colgroup><col class="time-col"/><col class="type-col"/><col class="park-col"/><col class="status-col"/><col class="opinion-col"/><col class="actor-col"/><col class="time-col"/><col class="expand-col"/></colgroup>
           <thead><tr><th>提交时间</th><th>审批类型</th><th>园区</th><th>状态</th><th>审批意见</th><th>审批人</th><th>审批时间</th><th><span class="sr-only">审批过程</span></th></tr></thead>
           <tbody v-for="{record,index} in filtered" :key="index">

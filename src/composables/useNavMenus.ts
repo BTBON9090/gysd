@@ -64,6 +64,7 @@ export const navMenus: NavItem[] = [
     children: [
       { key: 'settings-profile', label: '个人信息', path: '/settings' },
       { key: 'settings-member', label: '成员管理', path: '/settings/member' },
+      { key: 'settings-invitations', label: '我的邀请', path: '/settings/invitations' },
     ],
   },
 ]
