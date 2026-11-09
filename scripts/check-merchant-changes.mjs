@@ -13,7 +13,7 @@ try {
   const ob = useOnboardingStore(), change = useMerchantChangeStore()
   ob.fillDemoAll(); ob.status='approved'
   const initialName = ob.draft.serviceName
-  assert.equal(change.start(),true)
+  assert.equal(await change.start(),true)
   const draft = change.current().draft
   draft.serviceName = '变更后的服务商'
   draft.documents = { license:{source:'local-document:fixture',name:'license.png'} }
@@ -21,21 +21,21 @@ try {
   assert.equal(ob.draft.documents,undefined)
   draft.accountName='不一致账户'
   assert(ob.validateStep(5,draft).some(x=>x.includes('账户名称')))
-  assert.equal(change.submit(),false)
+  assert.equal(await change.submit(),false)
   draft.accountName=draft.entityName
   draft.park='不允许改变的园区'
-  assert.equal(change.submit(),false)
+  assert.equal(await change.submit(),false)
   draft.park=ob.draft.park
   draft.licenseLegalPerson='不一致法人'
-  assert.equal(change.submit(),false)
+  assert.equal(await change.submit(),false)
   draft.licenseLegalPerson=draft.legalPerson
-  assert.equal(change.submit(),true)
+  assert.equal(await change.submit(),true)
   assert.equal(ob.draft.serviceName,initialName)
-  assert.equal(change.start(),false)
-  assert.equal(change.review('rejected'),true)
+  assert.equal(await change.start(),false)
+  assert.equal(await change.review('rejected'),true)
   assert.equal(ob.draft.serviceName,initialName)
-  assert.equal(change.submit(),true)
-  assert.equal(change.review('approved'),true)
+  assert.equal(await change.submit(),true)
+  assert.equal(await change.review('approved'),true)
   assert.equal(ob.draft.serviceName,'变更后的服务商')
   assert.equal(ob.draft.documents.license.name,'license.png')
   assert.equal(change.current(),null)
